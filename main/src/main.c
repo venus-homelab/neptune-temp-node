@@ -68,8 +68,6 @@ static volatile int  g_led_cmd = -1;     /* -1 无 / 0 off / 1 on / 2 toggle */
 static volatile bool g_led_on = false;
 static volatile bool g_ota_go = false;
 static volatile int  g_lcd_cmd = -1;     /* -1 无 / 0=off 8=on 4-7=方向 */
-static volatile bool g_wt_mode = false;  /* wiretest 探针模式 */
-static wm_device_t  *g_adc_dev = NULL;   /* ADC 读电压用（MQTT 命令跨任务访问） */
 static float g_last_temp = 0.0f;
 static char g_ota_url[160] = APP_OTA_URL_DEFAULT;
 
@@ -187,45 +185,6 @@ static void event_handler_mqtt_recved_data(wm_mqtt_event_data_t *data, void *pri
         for (char *c = p; *c; c++) *c = (char)tolower((unsigned char)*c);
         if      (!strcmp(p, "off"))  g_lcd_cmd = LCD_IC_OFF;
         else if (!strcmp(p, "on"))   g_lcd_cmd = 8;   /* 重初始化并回状态页 */
-        else if (!strcmp(p, "dir0")) g_lcd_cmd = 4;
-        else if (!strcmp(p, "dir1")) g_lcd_cmd = 5;
-        else if (!strcmp(p, "dir2")) g_lcd_cmd = 6;
-        else if (!strcmp(p, "dir3")) g_lcd_cmd = 7;
-        else if (!strcmp(p, "probe")) g_lcd_cmd = 9;
-        else if (!strcmp(p, "allon"))  g_lcd_cmd = 10;
-        else if (!strcmp(p, "alloff")) g_lcd_cmd = 11;
-        else if (!strcmp(p, "fullon"))  g_lcd_cmd = 12;  /* 0xA5 全亮 */
-        else if (!strcmp(p, "readback")) g_lcd_cmd = 13; /* GPIO 回读 */
-        else if (!strcmp(p, "wiretest")) g_lcd_cmd = 14; /* 探针模式 */
-        else if (!strncmp(p, "outtest", 7) && p[7] >= '0' && p[7] <= '9') {
-            int gp = atoi(p + 7);            /* outtest26 = GPIO26 输出0 */
-            if (gp >= 0 && gp <= 31) g_lcd_cmd = 100 + gp;
-        }
-        else if (!strcmp(p, "regdump")) {
-            oled_regdump();                  /* 寄存器全 dump（排查死针） */
-        }
-        else if (!strncmp(p, "adc", 3)) { /* 读 ADC 电压：adc=全部（有串扰），adc0-3=单通道 */
-            int mv = -1;
-            int only = -1;   /* -1=全读，0-3=单通道 */
-            if (p[3] >= '0' && p[3] <= '3') only = p[3] - '0';
-            if (g_wt_mode) { oled_wiretest_stop(); g_wt_mode = false; led_init(); led_write(g_led_on); }
-            const wm_adc_channel_t chs[4] = {WM_ADC_CHANNEL_0, WM_ADC_CHANNEL_1,
-                                             WM_ADC_CHANNEL_2, WM_ADC_CHANNEL_3};
-            const char *names[4] = {"CH0/PA1", "CH1/PA4", "CH2/PA3", "CH3/PA2"};
-            if (g_adc_dev) {
-                int vdd = -1;
-                if (wm_drv_adc_chip_voltage_read_vdd(g_adc_dev, &vdd) == WM_ERR_SUCCESS)
-                    wm_log_info("ADC VDD(内部基准): %d mV", vdd);
-                for (int i = 0; i < 4; i++) {
-                    if (only >= 0 && i != only) continue;
-                    if (wm_drv_adc_oneshot(g_adc_dev, chs[i], &mv) == WM_ERR_SUCCESS)
-                        wm_log_info("ADC %s: %d mV", names[i], mv);
-                    vTaskDelay(pdMS_TO_TICKS(30));   /* 通道切换稳定间隔 */
-                }
-            } else {
-                wm_log_error("adc dev null");
-            }
-        }
         else wm_log_warn("unknown lcd cmd: %s", p);
     }
     free(data->mqtt_client_data_info.topic);
@@ -270,7 +229,6 @@ static void sensor_task(void *arg)
     wm_device_t *adc_dev = wm_drv_adc_init("adc");
     char payload[64];
     bool discovery_ok = false;
-    g_adc_dev = adc_dev;
 
     led_init();
 
@@ -315,7 +273,7 @@ static void sensor_task(void *arg)
             wm_log_info("publish %s (%d samples)", payload, ok);
             publish_str(TEMP_TOPIC, payload, 0);
             g_last_temp = (float)avg / 1000.0f;
-            if (!g_wt_mode && (g_lcd_cmd == -1 || g_lcd_cmd == 8))
+            if (g_lcd_cmd == -1 || g_lcd_cmd == 8)
                 oled_show_status(g_last_temp, g_led_on);   /* OLED 状态页随温度刷新 */
         } else {
             wm_log_error("read temperature failed");
@@ -325,32 +283,16 @@ static void sensor_task(void *arg)
         for (int w = 0; w < (REPORT_PERIOD_MS - TEMP_SAMPLES * SAMPLE_GAP_MS) / 100; w++) {
             vTaskDelay(pdMS_TO_TICKS(100));
             if (g_lcd_cmd >= 0) {
-                if (g_lcd_cmd == 14) {
-                    oled_wiretest_start();
-                    g_wt_mode = true;
-                    g_lcd_cmd = -1;
-                } else if (g_lcd_cmd >= 100) {
-                    oled_outtest_start(g_lcd_cmd - 100);   /* 100+GPIO：指定针输出0 */
-                    g_wt_mode = true;
-                    g_lcd_cmd = -1;
-                } else {
-                    if (g_wt_mode) { oled_wiretest_stop(); g_wt_mode = false; led_init(); led_write(g_led_on); }
-                    wm_log_info("LCD probe: %d", g_lcd_cmd);
-                    lcd_probe_show(g_lcd_cmd);   /* bit-bang 填充约 1~2 秒 */
-                    g_lcd_cmd = -1;
-                }
-            }
-            if (g_wt_mode) {
-                char wtbuf[48];
-                if (oled_wiretest_poll(wtbuf, sizeof(wtbuf)))
-                    publish_str("neptune/debug/wiretest", wtbuf, 0);
+                wm_log_info("LCD probe: %d", g_lcd_cmd);
+                lcd_probe_show(g_lcd_cmd);   /* bit-bang 填充约 1~2 秒 */
+                g_lcd_cmd = -1;
             }
             if (g_led_cmd >= 0) {
                 if (g_led_cmd == 1)      led_write(true);
                 else if (g_led_cmd == 0) led_write(false);
                 else                     led_write(!g_led_on);
                 publish_str(LED_STATE_TOPIC, g_led_on ? "ON" : "OFF", 1);
-                if (!g_wt_mode) oled_show_status(g_last_temp, g_led_on);   /* LED 状态同步到屏 */
+                oled_show_status(g_last_temp, g_led_on);   /* LED 状态同步到屏 */
                 g_led_cmd = -1;
             }
         }

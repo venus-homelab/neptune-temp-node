@@ -13,7 +13,7 @@
 
 /* 引脚（PA0-15=0-15，PB0=16 起） */
 #define PIN_CLK  WM_GPIO_NUM_26   /* PB10 D0/SCLK（v12 换脚） */
-#define PIN_MOSI WM_GPIO_NUM_23   /* PB7  D1/SDIN（2026-12-08 二次 wiretest 全针实测：右排 PB7 针真身=GPIO23，丝印为真） */
+#define PIN_MOSI WM_GPIO_NUM_23   /* PB7  D1/SDIN（右排 PB7 针，真身已实测=GPIO23） */
 #define PIN_RES  WM_GPIO_NUM_22   /* PB6  RES     */
 #define PIN_DC   WM_GPIO_NUM_27   /* PB11 DC      */
 #define PIN_CS   WM_GPIO_NUM_16   /* PB0  CS（大哥实测接在 PB0） */
@@ -80,22 +80,14 @@ static void delay_ms(int ms)
     while (ms--) { i = 4000; while (i--); }
 }
 
-static void spi_slow(void) { volatile int i = 3000; while (i--); }   /* v24b：×10，弱驱动 RC 充电到 99% */
-/* v24：MOSI 弱驱动——GPIO23(PB7) 输出驱动失效（实测），改用"输入+内部上拉/下拉切换"
-   输出 1/0（45kΩ 弱驱动；屏输入阻抗 MΩ 级、SPI 10kHz，完全够）。CLK 仍用活针推挽。 */
-static void mosi_weak(int v)
-{
-    volatile uint32_t *gb = (volatile uint32_t *)0x40011400;   /* GPIOB base */
-    if (v) { gb[3] |=  (1u << 7); gb[7] &= ~(1u << 7); }  /* pull_en bit7=1（上拉→3.3V） */
-    else   { gb[3] &= ~(1u << 7); gb[7] |=  (1u << 7); }  /* dn_ena bit7=1（下拉→0V）   */
-}
+static void spi_slow(void) { volatile int i = 300; while (i--); }
 static void spi_byte(uint8_t b)
 {
     for (int i = 7; i >= 0; i--) {
-        mosi_weak((b >> i) & 1);  /* MOSI 弱置位（寄存器直写，含稳定时间） */
-        gp_lo(PIN_CLK);           /* 下降沿：屏采样 SDIN */
+        if (b & (1 << i)) gp_hi(PIN_MOSI); else gp_lo(PIN_MOSI);
+        gp_lo(PIN_CLK);          /* 下降沿：屏采样 SDIN（ECBM 时序） */
         spi_slow();
-        gp_hi(PIN_CLK);           /* 回到空闲高（CPOL=1） */
+        gp_hi(PIN_CLK);
         spi_slow();
     }
 }
@@ -123,12 +115,7 @@ static void gpio_rearm(void)
     int pins[] = {PIN_CLK, PIN_MOSI, PIN_RES, PIN_DC, PIN_CS};
     for (int i = 0; i < 5; i++) {
         wm_drv_gpio_iomux_func_sel((wm_gpio_num_t)pins[i], WM_GPIO_IOMUX_FUN5);
-        if (pins[i] == PIN_MOSI) {
-            wm_drv_gpio_set_dir((wm_gpio_num_t)pins[i], WM_GPIO_DIR_INPUT);
-            mosi_weak(1);   /* 空闲态弱上拉=1 */
-        } else {
-            wm_drv_gpio_set_dir((wm_gpio_num_t)pins[i], WM_GPIO_DIR_OUTPUT);
-        }
+        wm_drv_gpio_set_dir((wm_gpio_num_t)pins[i], WM_GPIO_DIR_OUTPUT);
     }
 }
 
@@ -145,12 +132,7 @@ static void gpio_init(void)
     int pins[] = {PIN_CLK, PIN_MOSI, PIN_RES, PIN_DC, PIN_CS};
     for (int i = 0; i < 5; i++) {
         wm_drv_gpio_iomux_func_sel((wm_gpio_num_t)pins[i], WM_GPIO_IOMUX_FUN5);
-        if (pins[i] == PIN_MOSI) {
-            wm_drv_gpio_set_dir((wm_gpio_num_t)pins[i], WM_GPIO_DIR_INPUT);
-            mosi_weak(1);
-        } else {
-            wm_drv_gpio_set_dir((wm_gpio_num_t)pins[i], WM_GPIO_DIR_OUTPUT);
-        }
+        wm_drv_gpio_set_dir((wm_gpio_num_t)pins[i], WM_GPIO_DIR_OUTPUT);
     }
 }
 
@@ -283,49 +265,6 @@ void oled_show_status(float temp_c, bool led_on)
     oled_flush();
 }
 
-/* RES 线探针：在 PB2 输出 1Hz 复位脉冲（低100ms/高900ms，90秒），
-   屏 RES 已接 PB2 且接线正确时，屏应每秒闪一次（复位） */
-void oled_probe_res(void)
-{
-    char line[16];
-    gpio_rearm();
-    wm_log_info("RES probe start: touch RES wire to candidate pins");
-    for (int t = 1; t <= 60; t++) {
-        buf_clear();
-        draw_str6x8(30, 0, "PROBE RES");
-        snprintf(line, sizeof(line), "T=%d", t);
-        draw_str6x8(48, 2, line);
-        draw_str6x8(8, 4, "SCREEN BLINKS =");
-        draw_str6x8(8, 5, "WIRE IS ON PB2");
-        oled_flush();
-        gp_lo(PIN_RES); delay_ms(120);   /* 复位脉冲 */
-        gp_hi(PIN_RES);
-        for (int w = 0; w < 88; w++) { delay_ms(10); }
-    }
-    wm_log_info("RES probe done");
-}
-
-void oled_probe_dir(int mode)
-{
-    /* 方向切换测试页：左上/右上/左下/右下画角标，中间写 MODE 数字 */
-    char line[8];
-    dir_mode = mode;
-    oled_hw_init();
-    buf_clear();
-    draw_str6x8(50, 3, "MODE");
-    snprintf(line, sizeof(line), "%d", mode);
-    draw_char_big(60, 4, line[0], 2);
-    draw_fill_rect(0, 0, 20, 6, 1);          /* 左上角块 */
-    draw_fill_rect(108, 0, 20, 6, 1);        /* 右上角块 */
-    draw_fill_rect(0, 7, 20, 6, 1);          /* 左下角块 */
-    draw_fill_rect(108, 7, 20, 6, 1);        /* 右下角块 */
-    oled_flush();
-}
-
-void oled_probe_off(void)
-{
-    cmd(0xAE);   /* display off */
-}
 
 /* 杀手锏测试（v19：独立完备序列，不依赖 boot init 是否成功过）：
    电荷泵 + IREF 内部基准 + 全点发光 + 开显。链路一通整屏白亮。 */
@@ -341,106 +280,12 @@ void oled_fullon(void)
     cmd(0xAF);              /* display on */
 }
 
-/* GPIO 回读自检：5 根信号脚写高读回、写低读回，串口打印。
-   读回值 != 写入值 = 引脚被其他功能抢占或驱动链异常。 */
-void oled_readback(void)
-{
-    int pins[]  = {PIN_CLK, PIN_MOSI, PIN_RES, PIN_DC, PIN_CS};
-    const char *names[] = {"CLK/PB10", "MOSI/PB7", "RES/PB6", "DC/PB11", "CS/PB0"};
 
-    wm_log_info("GPIO readback self-test start");
-    for (int i = 0; i < 5; i++) {
-        gpio_rearm();
-        wm_drv_gpio_data_set((wm_gpio_num_t)pins[i]);
-        int hi = wm_drv_gpio_data_get((wm_gpio_num_t)pins[i]);
-        wm_drv_gpio_data_reset((wm_gpio_num_t)pins[i]);
-        int lo = wm_drv_gpio_data_get((wm_gpio_num_t)pins[i]);
-        wm_log_info("  %s: write1 read=%d, write0 read=%d  %s",
-                    names[i], hi, lo,
-                    (hi == 1 && lo == 0) ? "OK" : "*** MISMATCH ***");
-        gp_hi(pins[i]);   /* 恢复高（CS/RES 空闲态） */
-    }
-    wm_log_info("GPIO readback self-test done");
-}
 
-/* ---------- wiretest：PA0-15/PB0-15 全输入+上拉，固件当数字万用表 ----------
-   探针一端插屏幕 GND，另一端碰模组排针：碰到与屏幕 GND 连通的脚，该脚读 0。
-   MQTT neptune/debug/wiretest 上报 {"pa":"FFFF","pb":"FFFF"}（hex，1=高/悬空，0=接地）。 */
-static bool wt_active = false;
-static uint32_t wt_pa = 0xFFFFu, wt_pb = 0xFFFFu;
 
-void oled_wiretest_start(void)
-{
-    for (int i = 0; i < 32; i++) {
-        wm_drv_gpio_iomux_func_sel((wm_gpio_num_t)i, WM_GPIO_IOMUX_FUN5);
-        wm_drv_gpio_set_dir((wm_gpio_num_t)i, WM_GPIO_DIR_INPUT);
-        wm_drv_gpio_set_pullmode((wm_gpio_num_t)i, WM_GPIO_PULL_UP);
-    }
-    wt_active = true;
-    wm_log_info("wiretest ON: PA0-15/PB0-15 input+pullup, probe screen-GND to pins");
-}
-
-void oled_wiretest_stop(void)
-{
-    wt_active = false;
-    gpio_rearm();
-    wm_log_info("wiretest OFF, OLED pins restored");
-}
-
-/* outtest：指定 GPIO 设输出0，其余输入+上拉。
-   大哥用母母线桥接被测针 ↔ PB4 针(GPIO20)：wiretest 里 bit4 变 0 = 该针输出真实到达引脚。 */
-void oled_outtest_start(int gpio)
-{
-    for (int i = 0; i < 32; i++) {
-        wm_drv_gpio_iomux_func_sel((wm_gpio_num_t)i, WM_GPIO_IOMUX_FUN5);
-        wm_drv_gpio_set_dir((wm_gpio_num_t)i, WM_GPIO_DIR_INPUT);
-        wm_drv_gpio_set_pullmode((wm_gpio_num_t)i, WM_GPIO_PULL_UP);
-    }
-    wm_drv_gpio_iomux_func_sel((wm_gpio_num_t)gpio, WM_GPIO_IOMUX_FUN5);
-    wm_drv_gpio_set_dir((wm_gpio_num_t)gpio, WM_GPIO_DIR_OUTPUT);
-    wm_drv_gpio_data_reset((wm_gpio_num_t)gpio);   /* 输出 0 */
-    wt_active = true;
-    wm_log_info("outtest ON: GPIO%d output-low, bridge to PB4, watch bit4", gpio);
-}
-
-bool oled_wiretest_active(void) { return wt_active; }
 
 /* 有变化时填 out 并返回 true */
-bool oled_wiretest_poll(char *out, int outlen)
-{
-    if (!wt_active) return false;
-    uint32_t pa = 0, pb = 0;
-    for (int i = 0; i < 16; i++) {
-        if (wm_drv_gpio_data_get((wm_gpio_num_t)i) > 0)         pa |= (1u << i);
-        if (wm_drv_gpio_data_get((wm_gpio_num_t)(16 + i)) > 0)  pb |= (1u << i);
-    }
-    if (pa == wt_pa && pb == wt_pb) return false;
-    wt_pa = pa; wt_pb = pb;
-    snprintf(out, outlen, "{\"pa\":\"%04X\",\"pb\":\"%04X\"}", (unsigned)(pa & 0xFFFF), (unsigned)(pb & 0xFFFF));
-    return true;
-}
 
-/* regdump：dump GPIOA/GPIOB 全部 8 个寄存器 + PMU 前 16 字。
-   用于对比死针（PB0/1/4/5/7=bit0/1/4/5/7）与活针（PB6/10/11=bit6/10/11）的寄存器差异。 */
-void oled_regdump(void)
-{
-    volatile uint32_t *ga = (volatile uint32_t *)0x40011200;   /* WM_GPIOA_BASE_ADDR */
-    volatile uint32_t *gb = (volatile uint32_t *)0x40011400;   /* WM_GPIOB_BASE_ADDR */
-    volatile uint32_t *pmu = (volatile uint32_t *)0x40010D00;  /* WM_PMU_BASE_ADDR */
-    static const char *rn[8] = {"data", "data_en", "dir", "pull_en",
-                                "af_sel", "sf_s1", "af_s0", "dn_ena"};
-    wm_log_info("REGDUMP GPIOA(0x40011200):");
-    for (int r = 0; r < 8; r++)
-        wm_log_info("  A.%-7s(0x%02X)=0x%08X", rn[r], r * 4, (unsigned)ga[r]);
-    wm_log_info("REGDUMP GPIOB(0x40011400):");
-    for (int r = 0; r < 8; r++)
-        wm_log_info("  B.%-7s(0x%02X)=0x%08X", rn[r], r * 4, (unsigned)gb[r]);
-    wm_log_info("REGDUMP PMU(0x40010D00) first 16 words:");
-    for (int r = 0; r < 16; r += 4)
-        wm_log_info("  PMU[0x%02X]=%08X %08X %08X %08X", r * 4,
-                    (unsigned)pmu[r], (unsigned)pmu[r + 1],
-                    (unsigned)pmu[r + 2], (unsigned)pmu[r + 3]);
-}
 
 /* ---------- 对外：初始化（复用 lcd_probe.h 接口名） ---------- */
 void lcd_probe_init(void)
@@ -456,14 +301,7 @@ void lcd_probe_init(void)
 void lcd_probe_show(int mode)
 {
     switch (mode) {
-        case LCD_IC_OFF:  oled_probe_off(); break;
-        case 4: oled_probe_dir(0); break;   /* 方向测试 0-3 */
-        case 5: oled_probe_dir(1); break;
-        case 6: oled_probe_dir(2); break;
-        case 7: oled_probe_dir(3); break;
-        case 9: oled_probe_res(); break;   /* RES 脉冲探针 */
-        case 12: oled_fullon(); break;     /* 0xA5 全亮杀手锏 */
-        case 13: oled_readback(); break;   /* GPIO 回读自检 */
-        default: oled_hw_init(); buf_clear(); oled_flush(); break;
+        case LCD_IC_OFF:  cmd(0xAE); break;   /* 关屏 */
+        default:          oled_hw_init(); buf_clear(); oled_flush(); break;  /* on=重初始化+状态页 */
     }
 }
