@@ -68,15 +68,18 @@ void app(void)
 	uint32_t count = 0;
 	char buff[32];
 	os_is_running = 1;
+	uart0_loop_send_str("[A1] app enter\n");
 	rt_thread_idle_sethook(led_hook);
-	
+	uart0_loop_send_str("[A2] hook set, creating thread\n");
 	rt_thread_t uart_thread = rt_thread_create("UART_PROCESS_TASK", uart_process_task, (void*)0, 2048, RT_THREAD_PRIORITY_MAX-1, 50);		
 	rt_thread_startup(uart_thread);
+	uart0_loop_send_str("[A3] thread started, enter loop\n");
 		
 	while(1)
 	{
 		rt_thread_delay(1000);
 		++count;
+		if (count < 4) { sprintf(buff, "[A4] loop %d (tick alive)\n", count); uart0_loop_send_str(buff); }
 		sprintf(buff, "Main task:%d\n", count);
 		uart0_send_str(buff);
 	}

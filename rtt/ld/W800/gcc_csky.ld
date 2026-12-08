@@ -42,7 +42,7 @@ SECTIONS
 {
  .text : {
   . = ALIGN(0x4) ;
-  KEEP(*startup.o(.vectors))
+  /* vectors kept out of bin head: W800 expects entry code at run_addr */
   __stext = . ;
   *(.text)
   *(.text*)

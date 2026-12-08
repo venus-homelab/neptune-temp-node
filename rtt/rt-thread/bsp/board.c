@@ -33,8 +33,10 @@ RT_WEAK void *rt_heap_end_get(void)
  */
 void rt_hw_board_init()
 {
+    uart0_loop_send_str("[B1] board init enter\n");
     /* System Clock Update */
     user_board_init();
+    uart0_loop_send_str("[B2] user_board_init done\n");
 
     /* Call components board initial (use INIT_BOARD_EXPORT()) */
 #ifdef RT_USING_COMPONENTS_INIT
