@@ -1,0 +1,7 @@
+# 真实配置含 WiFi 密码/MQTT 地址，不入库（用 prj.config.example 模板）
+prj.config
+# 构建产物
+build/
+*.img
+*.fls
+*.bin
