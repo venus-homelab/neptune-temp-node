@@ -22,6 +22,7 @@ extern volatile unsigned int bt_f_restore, bt_f_save, bt_f_led;
 extern int bt_getc_timeout(uint8_t *c, uint32_t loops);
 #include "wm_ota_ops.h"
 #include "wm_partition_table.h"
+#include "wm_drv_adc.h"
 extern int wm_partition_table_init(void);
 
 /* isr.c 的 CORET 钩子：Nano 就绪前不打——timer 链表未初始化时
@@ -44,6 +45,7 @@ void user_tick_hook(void)
 
 static struct rt_thread led_thread;
 static char led_stack[512];
+static wm_device_t *g_adc_dev = NULL;   /* 温度传感器（ADC）设备 */
 
 /* PB8 裸寄存器：GPIOB base=0x40011400，data=+0x00，data_en=+0x04，PB8=bit8。
  * 绕开 wm_drv_gpio 的 FreeRTOS mutex——劫持态（调度器未启动）下
@@ -58,7 +60,7 @@ static void led_entry(void *p)
     PB8_DATAEN |= PB8_BIT;   /* 允许读写 PB8 */
     bt_f_led = 1;            /* led 线程进入（flag 直写） */
     while (1) {
-        bt_str("\r\n[led] tick ");
+        bt_str("\r\n[node] tick ");
         /* 十进制计数（证明 tick 周期性驱动，而不是只打一行） */
         unsigned v = (unsigned)i++;
         char buf[11];
@@ -66,6 +68,17 @@ static void led_entry(void *p)
         if (v == 0) buf[n++] = '0';
         while (v) { buf[n++] = (char)('0' + v % 10); v /= 10; }
         while (n) bt_putc(buf[--n]);
+
+        /* v25 移植：片内温度传感器（毫摄氏度 → xx.xx°C） */
+        if (g_adc_dev) {
+            int t = 0;
+            if (wm_drv_thermal_sensor_read_temperature(g_adc_dev, &t) == 0) {
+                bt_str(" temp=");
+                bt_num(t / 1000); bt_putc('.'); bt_num(t % 1000);
+            } else {
+                bt_str(" temp=ERR");
+            }
+        }
 
         PB8_DATA &= ~PB8_BIT;   /* 亮（低电平） */
         bt_f_led = 2;           /* mdelay 前 */
@@ -172,29 +185,60 @@ static void ota_xmodem_recv(unsigned int total_size)
 static struct rt_thread ota_thread;
 static char ota_stack[1024];
 
+/* 行缓冲命令解析：temp / ver / upd:<size>（\n 结尾） */
+static char cmd_line[32];
+static unsigned int cmd_pos = 0;
+
+static void ota_cmd_exec(const char *line)
+{
+    if (strncmp(line, "upd:", 4) == 0) {
+        unsigned int size = 0;
+        const char *s = line + 4;
+        while (*s >= '0' && *s <= '9') { size = size * 10u + (unsigned)(*s - '0'); s++; }
+        bt_str("\r\n[ota] upd cmd, size="); bt_num(size); bt_str("\r\n");
+        if (size) ota_xmodem_recv(size);
+    } else if (strcmp(line, "temp") == 0) {
+        if (!g_adc_dev) { bt_str("\r\n[cmd] adc not ready\r\n"); return; }
+        int t = 0;
+        if (wm_drv_thermal_sensor_read_temperature(g_adc_dev, &t) == 0) {
+            bt_str("\r\n[cmd] temp=");
+            bt_num(t / 1000); bt_putc('.'); bt_num(t % 1000);
+            bt_str(" C\r\n");
+        } else {
+            bt_str("\r\n[cmd] temp=ERR\r\n");
+        }
+    } else if (strcmp(line, "ver") == 0) {
+        char ver[16] = {0};
+        bt_str("\r\n[cmd] ver=");
+        if (wm_ota_ops_get_version(ver) == 0) bt_str(ver);
+        else bt_str("unknown");
+        bt_str("\r\n");
+    } else if (line[0]) {
+        bt_str("\r\n[cmd] ? ");
+        bt_str(line);
+        bt_str(" (cmds: temp|ver|upd:<size>)\r\n");
+    }
+}
+
 static void ota_entry(void *p)
 {
-    uint8_t st = 0;
-    unsigned int size = 0;
     uint32_t smoke = 0;
 
     while (1) {
         uint8_t c;
         if (!bt_getc_timeout(&c, 20000)) continue;   /* ~10ms 轮询 */
 
-        /* upd:<size>\n 命令解析 */
-        if (st == 0 && c == 'u') st = 1;
-        else if (st == 1 && c == 'p') st = 2;
-        else if (st == 2 && c == 'd') st = 3;
-        else if (st == 3 && c == ':') { st = 4; size = 0; }
-        else if (st == 4 && c >= '0' && c <= '9') { size = size * 10u + (c - '0'); }
-        else if (st == 4 && (c == '\n' || c == '\r')) {
-            bt_str("\r\n[ota] upd cmd, size="); bt_num(size); bt_str("\r\n");
-            if (size == 0) { st = 0; continue; }
-            ota_xmodem_recv(size);
-            st = 0;
+        if (c == '\n' || c == '\r') {
+            cmd_line[cmd_pos] = 0;
+            ota_cmd_exec(cmd_line);
+            cmd_pos = 0;
+            continue;
         }
-        else st = 0;
+        if (cmd_pos < sizeof(cmd_line) - 1) {
+            cmd_line[cmd_pos++] = (char)c;
+        } else {
+            cmd_pos = 0;   /* 溢出丢弃 */
+        }
 
         /* 一次性线程上下文冒烟：确认驱动 API 在 Nano 线程可用 */
         if (smoke == 0) {
@@ -250,6 +294,12 @@ int main(void)
     /* LED 针脚配置为输出（GPIO 驱动已在 soc_init 阶段初始化好） */
     wm_drv_gpio_iomux_func_sel(WM_GPIO_NUM_24, WM_GPIO_IOMUX_FUN5);
     wm_drv_gpio_set_dir(WM_GPIO_NUM_24, WM_GPIO_DIR_OUTPUT);
+
+    /* v25 移植：片内温度传感器（ADC 驱动，dt 设备 "adc"） */
+    g_adc_dev = wm_drv_adc_init("adc");
+    bt_str("[node] adc init=");
+    bt_num(g_adc_dev ? 1 : 0);
+    bt_str("\r\n");
 
     /* 优先级必须 < RT_THREAD_PRIORITY_MAX(8)！原值 25 越界写
      * priority_table[25] 踩内存 + __rt_ffs 永远挑中 idle（2026-12-09 实锤） */
