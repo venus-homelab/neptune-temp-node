@@ -19,6 +19,9 @@ extern void bt_putc(char c);
 extern void bt_hex(unsigned int v);
 extern void bt_dump_flags(void);
 extern volatile unsigned int bt_f_restore, bt_f_save, bt_f_led;
+#include "wm_ota_ops.h"
+#include "wm_partition_table.h"
+extern int wm_partition_table_init(void);
 
 /* isr.c 的 CORET 钩子：Nano 就绪前不打——timer 链表未初始化时
  * rt_tick_increase 会走零链表/NULL thread，今天上午的静默悬案之一 */
@@ -78,6 +81,34 @@ int main(void)
 {
     bt_mark('Z');   /* boot trace: reached temp_rtt main() */
     bt_str("\r\n[rtt] nano boot\r\n");
+
+    /* OTA 只读自检：验证 ops API 在 Nano 上下文可用（不擦写） */
+    {
+        /* 劫持跳过了 wm_start_task 里的三件套：flash 驱动 → 分区表 → dt */
+        extern wm_device_t *wm_drv_flash_init(const char *dev_name);
+        wm_drv_flash_init("iflash");
+        wm_partition_table_init();
+        wm_ota_ops_ctx_t octx;
+        char ver[16] = {0};
+        wm_partition_item_t pitem = {0};
+        int r1 = wm_partition_table_find("app", &pitem);
+        int r2 = wm_partition_table_find("app_ota", &pitem);
+        bt_str("[ota] find app=");
+        bt_num(r1 == 0 ? 1 : 0);
+        bt_str(" app_ota=");
+        bt_num(r2 == 0 ? 1 : 0);
+        bt_str("\r\n");
+        if (wm_ota_ops_get_ota_partition(&octx) == 0) {
+            bt_str("[ota] app=0x"); bt_hex(octx.app_addr);
+            bt_str("/"); bt_num(octx.app_size);
+            bt_str(" ota=0x"); bt_hex(octx.app_ota_addr);
+            bt_str("/"); bt_num(octx.app_ota_size);
+            bt_str("\r\n");
+        }
+        if (wm_ota_ops_get_version(ver) == 0) {
+            bt_str("[ota] version="); bt_str(ver); bt_str("\r\n");
+        }
+    }
 
     rt_hw_board_init();
     rt_system_tick_init();

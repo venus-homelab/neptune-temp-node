@@ -5,6 +5,7 @@ list(APPEND ADD_INCLUDE "/home/hesper/homelab/tmp/wm_iot_sdk/components/wm_hal/i
 list(APPEND ADD_INCLUDE "/home/hesper/homelab/tmp/wm_iot_sdk/components/wm_soc/w80x/include")
 list(APPEND ADD_INCLUDE "/home/hesper/homelab/tmp/wm_iot_sdk/components/xt804/include")
 list(APPEND ADD_INCLUDE "/home/hesper/homelab/tmp/wm_iot_sdk/components/xt804/include/csi_core")
+list(APPEND ADD_INCLUDE "/home/hesper/homelab/tmp/wm_iot_sdk/components/wm_ota/include")
 
 file(GLOB NANO_SRCS "src/nano/*.c")
 file(GLOB NANO_LIBCPU_C "src/nano/libcpu/*.c")
