@@ -1,23 +1,69 @@
-# RT-Thread Nano @ WM_IoT_SDK 排查笔记（2026-12-08 晚）
+# RT-Thread Nano @ WM_IoT_SDK 排查笔记（2026-12-09 全天）
 
-## 关键认知（已实证）
-1. W800 镜像启动约定：bootloader 跳 run_addr 执行——**bin 开头必须是可执行入口**
-   （WM 官方 bin[0] 的 4 字节 0x0800F518 本身就是一条合法跳转指令，即"自启动向量"）
-2. RT-Thread 向量表[0] 放 .long 数据 = bootloader 执行数据 → [E] to rom 1038 → BootROM C 循环
-3. isr.c 的 CORET 中断默认走 FreeRTOS 分支（xPortSysTickHandler 在未初始化状态=崩溃），
-   已加 user_tick_mode/user_tick_hook weak 钩子（isr.c，SDK 层唯一改动）
-4. LED 常亮实证：调度器和 led 线程跑到了 data_reset，卡在 mdelay（tick 未接通）
+## 🎉 终局：Nano 在 W800 上跑通
+- LED 1Hz 闪烁 + 串口 `[led] tick N` 连续递增，rst=6/save=4/led=3 全绿
+- led↔idle 双向切换（含 SAVE 路径 stm r15-r31）均正常
+- 方案：**wm_start 劫持** —— FreeRTOS 调度器不启动，main() 直接在
+  reset 上下文跑 Nano 初始化，Nano 独占 CPU
 
-## 待查（下次开工清单）
-- [ ] WM 原生构建版（temp_rtt.img 404KB，串口烧录成功但静默）：
-      在 WM 启动链 main 之前插裸 UART 打点定位
-- [ ] tick 对接验证：user_tick_mode=1 + CORET CSR=0x7 已配置，LED 闪烁/led tick 日志待确认
-- [ ] 404KB 瘦身：关 LWIP/MBEDTLS 无效，WM 组件自动初始化引用链所致（w60x BSP 的
-      SConscript 精简思路可参考）
-- [ ] 中断模型确认：CK804 的 VBR+offset 是"地址表"还是"指令表"（决定 nano 的
-      .long 表结构对不对）
+## 根因链（按发现顺序）
+1. **昨天"静默挂起"其实是烧写损坏**：404KB@2Mbaud xmodem 不稳（NAK 中止），
+   今天用 1Mbaud 后 5 连发全过。flasher 已固化 1M + xmodem 超时 3s
+2. **启动链插桩**（bt_mark 裸 UART 打点，R v d b c S s W 1-5 J Z M U F P N D C m Z）
+   发现：WM 的 bin 开头本来就是向量表（__Vectors@0x0800F400 + reset_handler@+0x118），
+   与 v25 同构 —— 昨天对 standalone 版"bin 头必须是可执行入口"的结论不适用 WM 原生构建
+3. **UART0 时钟被 wm_soc_basic_init 关闭**（mask 含 UART0_GATE_EN，SDK 注释
+   "except uart0" 是写反的误导）→ bt_putc 里强制 `RCC_CLK_EN(0x40000E00) |= BIT1`，
+   打印黑洞消失。上午"3/4/5/T/G/M 消失"也是它，不是 FIFO 冲刷
+4. **Nano 必须手动建 idle**：`rt_thread_idle_init()` 不调（Nano 无 components_system_init
+   自动调用）→ mdelay 后 ready 队列空 → 越界挑线程 → 崩
+5. **tick NULL 守卫**：调度器启动前 rt_thread_self()==NULL，
+   rt_tick_increase 的 `--thread->remaining_tick` 会踩 NULL+offset（clock.c 已修，
+   上游同款守卫）
+6. **PSR 初始值对齐 FreeRTOS**：0x80000140 → 0x80000340（bit9=MM 位，
+   core_804.h: Unsymmetrical masking bit）
+7. **🎯 最终根因：RT_THREAD_PRIORITY_MAX=8 而 led 线程用优先级 25**
+   - priority_table[25] 越界写踩 bss 其他全局（stat/flag/打印黑洞全是次生灾害）
+   - ready_group = 1<<25 | 1<<7 → __rt_ffs 永远先命中 bit7(idle) → led 永远不被调度
+   - 修复：led 优先级 25 → 3（Nano 配置只给 8 个优先级）
+8. 教训：**创建线程前先看内核配置的优先级上限**；多个"怪象"共用一个根因时，
+   先修配置类错误再追查表象
+
+## 劫持方案要点（temp_rtt 现状）
+- wm_system.c wm_start：wm_libc_init 后直接 `main()`，不 create task 不启调度器
+- context_x804.s：tspend_handler 强符号（Nano 版）；FreeRTOS 的同名 handler
+  已改名 freertos_tspend_handler_unused 让位
+- isr.c：user_tick_mode=1（isr.c 不调 xPortSysTickHandler）+ user_tick_hook
+  → SysTick_Handler，nano_tick_ready 守卫（Nano init 完才喂 tick）
+- main.c：CORET 由 wm_sys_clk_set(SysTick_Config) 配好，**不要再手动写
+  CORET_RELOAD**（DT 配置 CPU=80MHz，159999 是按 160MHz 算错的）
+- GPIO：led 线程裸写 GPIOB 寄存器（data=0x40011400, data_en=+0x04, PB8=bit8）。
+  wm_drv_gpio 的 mutex_acquire(WAIT_TIME_MAX) 在劫持态会永久阻塞，线程里勿用
+- 编译期发现：context_x804.s 的 `ldm/stm r15-r31`（17 reg）编码合法且实测能跑
+
+## 诊断方法论（可复用）
+- 启动链打点：裸 UART bt_mark + 每步一字节，一次烧录定位死点
+- 串口在线程上下文失效时：**纯汇编直写内存 flag**（禁 jbsr 调 C——曾疑似
+  毒死 rte，后证实是优先级越界的次生灾害，但 handler 内调 C 仍是坏实践）+
+  tick ISR 上下文（已证明能打印）定期 dump
+- tick ISR 里 `mfcr epc` 读到的是被中断主流程的 PC —— 主循环卡哪一条指令
+  一目了然（本次靠它发现 idle_entry 在空转）
+- LED 作为观测点不可靠：GPIO 配成输出时输出寄存器默认 0（低电平亮），
+  "亮/灭"可能只是配置副作用
 
 ## 命令速查
-- 构建: python3 $WM_IOT_SDK_PATH/tools/wm/wm.py build （在 examples/temp_rtt/）
-- 串口烧: ~/homelab/tmp/neptune-flash-rtt.py（IMAGE 指向对应 .img）
+- 构建: `PATH=~/homelab/tmp/csky-tools/bin:$PATH` + `python3 ~/homelab/tmp/wm_iot_sdk/tools/wm/wm.py build`（在 examples/temp_rtt/）
+  - 依赖：pip3 install --user --break-system-packages colorama pyprind + tools/wm/requirements.txt
+- 烧录: `~/homelab/tmp/neptune-flash-rtt.py`（1Mbaud 版，按住 RESET→启动脚本→synced 后松手；
+  失败可连试——设备常残留 BootROM C 流态免按 RESET）
+- 监听: pyserial 115200 8N1 读 /dev/ttyUSB0
+- SDK 改动备份: ~/homelab/tmp/sdk-boottrace-backup/（startup.S cpu_init.c
+  wm_soc_init.c wm_system.c cpu_task_sw.S）
 - 恢复温度节点: 烧 ~/homelab/tmp/ota-firmware/temp_node_v25_backup.fls
+
+## 下一步（可选）
+- [ ] 清理诊断打点（保留 bt_mark 骨架），把 dbg/flag 输出精简
+- [ ] 瘦身：397KB 里 LWIP/mbedtls/wifi 等未用组件整包链接，砍掉后 <100KB 可期
+- [ ] standalone rtt/（非 SDK 构建）同样检查 PRIORITY_MAX 配置——昨天的
+      "tick 未接通"结论需要用今天的认知重审
+- [ ] temp_node v25 生产固件不受影响（独立 example 目录）
