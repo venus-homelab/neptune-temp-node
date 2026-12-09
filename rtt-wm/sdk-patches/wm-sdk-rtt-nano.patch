@@ -19,6 +19,9 @@ index e9bf528..5de013f 100644
      subi     sp, 68
      stm      r0-r13, (sp)
      stw      r15, (sp, 56)
+diff --git a/components/wm_soc/w80x/lib/librf.a b/components/wm_soc/w80x/lib/librf.a
+index 254eeb0..4de140c 100644
+Binary files a/components/wm_soc/w80x/lib/librf.a and b/components/wm_soc/w80x/lib/librf.a differ
 diff --git a/components/wm_soc/w80x/src/wm_soc_init.c b/components/wm_soc/w80x/src/wm_soc_init.c
 index a91d1a0..be5df19 100644
 --- a/components/wm_soc/w80x/src/wm_soc_init.c
@@ -123,6 +126,27 @@ index ba2dd9c..3f303ab 100644
  
      return;
  }
+diff --git a/components/xt804/CMakeLists.txt b/components/xt804/CMakeLists.txt
+index 4086e40..c85f4e0 100644
+--- a/components/xt804/CMakeLists.txt
++++ b/components/xt804/CMakeLists.txt
+@@ -12,9 +12,13 @@ if(${CONFIG_CHIP_W80X})
+                           "src/vectors.S"
+                           )
+ 
+-    list(APPEND ADD_STATIC_LIB "${SDK_PATH}/components/wm_soc/${CONFIG_CHIP_FAMILY_NAME}/lib/libcsi_math.a"
+-                               "${SDK_PATH}/components/wm_soc/${CONFIG_CHIP_FAMILY_NAME}/lib/libcsi_dsp2_nn.a"
+-                               )
++    # libcsi_math/libcsi_dsp2_nn 不再链接（2026-12-09 temp_rtt）：
++    # whole-archive 强拉会带出 soft-float f64 成员（FPU ABI 冲突 + 拉 crt0）
++    # 和悬空引用成员（csi_radix4_butterfly_q15 等库内无定义）。RT-Thread
++    # Nano 实验版完全不用 DSP 数学。需要时改回。
++    #list(APPEND ADD_STATIC_LIB "${SDK_PATH}/components/wm_soc/${CONFIG_CHIP_FAMILY_NAME}/lib/libcsi_math.a"
++    #                           "${SDK_PATH}/components/wm_soc/${CONFIG_CHIP_FAMILY_NAME}/lib/libcsi_dsp2_nn.a"
++    #                           )
+ 
+     register_component()
+ endif()
 diff --git a/components/xt804/src/cpu_init.c b/components/xt804/src/cpu_init.c
 index 6ca9d4a..a5af109 100644
 --- a/components/xt804/src/cpu_init.c

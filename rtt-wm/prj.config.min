@@ -1,0 +1,36 @@
+#
+# temp_rtt 最小配置（RT-Thread Nano 劫持实验版，2026-12-09）
+# 网络/WiFi/BT 全关 —— Nano 独占 CPU，SDK 只当驱动库用
+#
+
+#
+# 网络/安全 全关
+#
+# CONFIG_COMPONENT_NET_MANAGER_ENABLED is not set
+# CONFIG_COMPONENT_LWIP_ENABLED is not set
+# CONFIG_COMPONENT_MBEDTLS_ENABLED is not set
+# CONFIG_COMPONENT_MQTT_ENABLED is not set
+# CONFIG_COMPONENT_HTTP_CLIENT_ENABLED is not set
+# CONFIG_COMPONENT_WIFI_ENABLED is not set
+# CONFIG_COMPONENT_NM_WIFI_STA_ENABLED is not set
+
+#
+# OTA 关（实验版不需要）
+#
+# CONFIG_WM_PARTITION_TABLE_WITH_OTA is not set
+# CONFIG_COMPONENT_OTA_ENABLED is not set
+# CONFIG_COMPONENT_OTA_HTTP_ENABLED is not set
+
+#
+# GPIO/日志保留（board 基础）
+#
+CONFIG_COMPONENT_DRIVER_GPIO_ENABLED=y
+
+#
+# 芯片无线能力全关（Nano 实验版不用 RF/WiFi/BT）
+# librf 的 IQ 校准代码拉 sqrt/sin/cos + crt0，全链移除
+#
+# CONFIG_CHIP_HAVE_RF is not set
+# CONFIG_CHIP_HAVE_WIFI is not set
+# CONFIG_CHIP_HAVE_BT is not set
+# CONFIG_COMPONENT_RF_ENABLED is not set
