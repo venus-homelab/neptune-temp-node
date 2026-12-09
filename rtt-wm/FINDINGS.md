@@ -88,3 +88,24 @@
 - [ ] standalone rtt/（非 SDK 构建）同样检查 PRIORITY_MAX 配置——昨天的
       "tick 未接通"结论需要用今天的认知重审
 - [ ] temp_node v25 生产固件不受影响（独立 example 目录）
+
+## 串口自升级 + v25 移植（同日下午，分支重整前）
+- **免 RESET 固件迭代**：app 内置 ota 线程（裸 UART RX 轮询）监听
+  `upd:<size>\n` → xmodem-1k 接收器（CRC16/重发/重复块/size 截断 padding）
+  → wm_ota_ops begin/write/end → reboot → bootloader unxz 切区（日志实证）
+- **数据格式 = temp_rtt_ota.img**（0xA0FFFF9F 压缩镜像，ops_write 首块校验
+  magic）；末块 0x1A padding 靠 PC 通告 size 截断，否则 ops_end 的 CRC 崩
+- **SDK 日志污染 xmodem ACK 通道**（"I (0) [ota] ops:..." 混进 ACK 位）：
+  LOG_DEFAULT_LEVEL 是 choice 组，须选成员（CONFIG_LOG_DEFAULT_LEVEL_WARN=y）
+  而非数字赋值；降到 WARN 后通道干净
+- **Nano 线程上下文的驱动 API 可用性**：ota 线程 smoke 测试通过
+  （get_ota_partition/ops_write 全链 OK）——GPIO 当时的 mutex 挂死未复现，
+  怀疑是越界踩内存的次生灾害；但"无 prompt 的 kconfig 符号用户设不了"、
+  "驱动内部 wm_log 走 soc_init 的早期通道"两条认知保留
+- **v25 移植**：片内温度（wm_drv_adc_init("adc") +
+  wm_drv_thermal_sensor_read_temperature，毫度）→ [node] tick=N temp=xx.xxx；
+  命令行缓冲框架（temp/ver/upd）。实测 30.1~30.9°C
+- **部署方式革新**：移植版烧录用串口自升级完成（零 RESET）——自升级
+  首战即验收
+- 分支重整：main=Nano 现役，v25-freertos=FreeRTOS 归档；WiFi/MQTT 在
+  Nano 架构下不可用（FreeRTOS 栈冲突），v25 分支保留该能力
