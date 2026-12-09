@@ -19,6 +19,7 @@ extern void bt_putc(char c);
 extern void bt_hex(unsigned int v);
 extern void bt_dump_flags(void);
 extern volatile unsigned int bt_f_restore, bt_f_save, bt_f_led;
+extern int bt_getc_timeout(uint8_t *c, uint32_t loops);
 #include "wm_ota_ops.h"
 #include "wm_partition_table.h"
 extern int wm_partition_table_init(void);
@@ -77,6 +78,134 @@ static void led_entry(void *p)
 
 /* CORET 由 wm_sys_clk_set(SysTick_Config) 配好（时钟一致），不再手动改 reload */
 
+/* ===== 串口自升级：upd:<size>\n → xmodem-1k 收 ota.img → 写升级区 → reboot =====
+ * 数据格式 = temp_rtt_ota.img（0xA0FFFF9F 压缩镜像，ops_write 首块校验 magic）。
+ * 末块 padding 靠 PC 通告的 total_size 截断，保 ops_end 的 CRC 校验通过。 */
+#define XSOH  0x01
+#define XSTX  0x02
+#define XEOT  0x04
+#define XACK  0x06
+#define XNAK  0x15
+#define XC    0x43
+#define XBLK  1024
+
+static uint16_t xcrc16(const uint8_t *p, unsigned int n)
+{
+    uint16_t crc = 0;
+
+    while (n--) {
+        crc ^= (uint16_t)(*p++) << 8;
+        for (int i = 0; i < 8; i++) {
+            crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) : (uint16_t)(crc << 1);
+        }
+    }
+    return crc;
+}
+
+static void ota_xmodem_recv(unsigned int total_size)
+{
+    wm_ota_ops_ctx_t octx;
+    static uint8_t blk[4 + XBLK + 2];   /* STX+seq+~seq+1024+crc16 */
+    unsigned int file_pos = 0;          /* 文件位置（含 64B header） */
+    unsigned int wrote = 0;
+    uint8_t expect = 1, blk_type = 0;
+    unsigned int in_blk = 0, blk_len = 0;
+    int phase = 0;                      /* 0=等起始 1=收块 */
+    uint32_t idle = 0;
+    uint8_t c;
+
+    if (wm_ota_ops_get_ota_partition(&octx) != 0) { bt_str("[ota] no part\r\n"); return; }
+    if (wm_ota_ops_begin(&octx, OTA_WITH_SEQUENTIAL_WRITES) != 0) { bt_str("[ota] begin fail\r\n"); return; }
+    bt_str("\r\n[ota] READY - start xmodem-1k now\r\n");
+
+    while (1) {
+        if (!bt_getc_timeout(&c, 60000)) {          /* ~30ms */
+            if (phase == 0) bt_putc(XC);
+            if (++idle > 2000) { bt_str("\r\n[ota] timeout 60s\r\n"); return; }
+            continue;
+        }
+        idle = 0;
+        if (phase == 0) {
+            if (c == XSTX || c == XSOH) {
+                blk_type = c; blk[0] = c; in_blk = 1;
+                blk_len = (blk_type == XSTX) ? (3u + XBLK + 2u) : (3u + 128u + 2u);
+                phase = 1;
+            }
+            continue;
+        }
+        blk[in_blk++] = c;
+        if (in_blk < blk_len) continue;
+
+        /* 块收满 */
+        unsigned int data_len = (blk_type == XSTX) ? XBLK : 128u;
+        uint8_t seq = blk[1], seq_inv = blk[2];
+        uint8_t *data = &blk[3];
+        uint16_t crc_rx = (uint16_t)((blk[3 + data_len] << 8) | blk[3 + data_len + 1]);
+
+        if (seq_inv != (uint8_t)(0xFFu - seq) || crc_rx != xcrc16(data, data_len)) {
+            bt_putc(XNAK); phase = 0; continue;      /* 坏块：等重发 */
+        }
+        if (seq == (uint8_t)(expect - 1)) { bt_putc(XACK); phase = 0; continue; }  /* 重复块 */
+        if (seq != expect) { bt_putc(XNAK); phase = 0; continue; }
+
+        /* 有效新块：按 total_size 截断 padding 后写入 */
+        unsigned int remain = (file_pos < total_size) ? (total_size - file_pos) : 0u;
+        unsigned int wr = (data_len > remain) ? remain : data_len;
+        if (wr > 0) {
+            if (wm_ota_ops_write(&octx, data, wr) != 0) { bt_putc(XNAK); phase = 0; continue; }
+            wrote += wr;
+        }
+        file_pos += data_len;
+        expect++;
+        bt_putc(XACK);
+        phase = 0;
+
+        if (file_pos >= total_size) {
+            if (wm_ota_ops_end(&octx) != 0) { bt_str("\r\n[ota] end/crc FAIL\r\n"); return; }
+            bt_str("\r\n[ota] written "); bt_num(wrote);
+            bt_str(" bytes, rebooting\r\n");
+            wm_ota_ops_reboot();
+        }
+    }
+}
+
+static struct rt_thread ota_thread;
+static char ota_stack[1024];
+
+static void ota_entry(void *p)
+{
+    uint8_t st = 0;
+    unsigned int size = 0;
+    uint32_t smoke = 0;
+
+    while (1) {
+        uint8_t c;
+        if (!bt_getc_timeout(&c, 20000)) continue;   /* ~10ms 轮询 */
+
+        /* upd:<size>\n 命令解析 */
+        if (st == 0 && c == 'u') st = 1;
+        else if (st == 1 && c == 'p') st = 2;
+        else if (st == 2 && c == 'd') st = 3;
+        else if (st == 3 && c == ':') { st = 4; size = 0; }
+        else if (st == 4 && c >= '0' && c <= '9') { size = size * 10u + (c - '0'); }
+        else if (st == 4 && (c == '\n' || c == '\r')) {
+            bt_str("\r\n[ota] upd cmd, size="); bt_num(size); bt_str("\r\n");
+            if (size == 0) { st = 0; continue; }
+            ota_xmodem_recv(size);
+            st = 0;
+        }
+        else st = 0;
+
+        /* 一次性线程上下文冒烟：确认驱动 API 在 Nano 线程可用 */
+        if (smoke == 0) {
+            smoke = 1;
+            wm_ota_ops_ctx_t octx;
+            int r = wm_ota_ops_get_ota_partition(&octx);
+            bt_str("[ota] thread smoke: "); bt_num(r == 0 ? 1 : 0); bt_str("\r\n");
+        }
+    }
+}
+
 int main(void)
 {
     bt_mark('Z');   /* boot trace: reached temp_rtt main() */
@@ -127,6 +256,11 @@ int main(void)
     rt_thread_init(&led_thread, "led", led_entry, RT_NULL,
                    led_stack, sizeof(led_stack), 3, 10);
     rt_thread_startup(&led_thread);
+
+    /* OTA 监听线程：轮询 upd:<size> 命令（优先级低于 led） */
+    rt_thread_init(&ota_thread, "ota", ota_entry, RT_NULL,
+                   ota_stack, sizeof(ota_stack), 4, 10);
+    rt_thread_startup(&ota_thread);
 
     bt_str("\r\n[rtt] scheduler starting\r\n");
     nano_tick_ready = 1;   /* tick 从此驱动 Nano 时基（就绪位在调度器启动前一刻打开） */
