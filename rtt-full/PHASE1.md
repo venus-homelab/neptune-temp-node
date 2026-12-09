@@ -47,3 +47,16 @@ v25（FreeRTOS）归档于 v25-freertos 分支；Nano 版（main）保持可用�
 - 自升级依赖设备内旧固件的 upd 监听；full 版移植完 Phase 6（自升级移植）
   前，刷 full 版要用 BootROM（按 RESET）
 - 构建命令：cd bsp/w800 && scons（需 PATH 加 csky-tools/bin）
+- 串口：/dev/ttyUSB0 115200（CH340，偶发掉线，重新插拔即回）
+- BootROM 烧录：~/homelab/tmp/neptune-flash-rtt.py（IMAGE 变量切固件路径）；
+  配合姿势：**按住 RESET → 启动脚本 → 提示 synced 后松手**；设备常残留
+  BootROM C 流态可免按 RESET
+- 救砖备份：~/homelab/tmp/ota-firmware/temp_node_v25_backup.fls（全片恢复，
+  用 BootROM 烧）
+- PC 端自升级脚本：~/homelab/tmp/neptune-ota-serial.py（只对 main 分支
+  Nano 版有效，full 版无 upd 监听）
+- WM_IoT_SDK 参考构建环境（Phase 2 起扫 WiFi 库 API 面用）：
+  PATH 加 ~/homelab/tmp/cmake-3.25.1/bin、~/homelab/tmp/wm-venv/bin、
+  ~/homelab/tmp/csky-tools/bin
+- 经验教训正本：rtt-wm/FINDINGS.md（Nano 移植全程踩坑记录，Phase 2+
+  会再用到——FPU ABI、cmake 3.25.1、librf.a/libcsi_math 瘦身等）
