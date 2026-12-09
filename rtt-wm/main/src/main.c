@@ -19,9 +19,6 @@ extern void bt_putc(char c);
 extern void bt_hex(unsigned int v);
 extern void bt_dump_flags(void);
 extern volatile unsigned int bt_f_restore, bt_f_save, bt_f_led;
-/* context_x804.s/cpu.c 的切换状态变量（诊断用） */
-extern rt_uint32_t rt_interrupt_from_thread, rt_interrupt_to_thread;
-extern rt_uint32_t rt_thread_switch_interrupt_flag;
 
 /* isr.c 的 CORET 钩子：Nano 就绪前不打——timer 链表未初始化时
  * rt_tick_increase 会走零链表/NULL thread，今天上午的静默悬案之一 */
@@ -31,7 +28,6 @@ void user_tick_hook(void)
 {
     extern void SysTick_Handler(void);
     static int first_tick = 1;
-    static int dump_cnt = 0;
 
     if (nano_tick_ready) {
         if (first_tick) {
@@ -39,12 +35,6 @@ void user_tick_hook(void)
             bt_mark('K');   /* 首个 post-switch tick：tick ISR 活着 */
         }
         SysTick_Handler();   /* board.c: rt_interrupt_enter + rt_tick_increase + leave */
-
-        /* 每 1000 tick dump 一次诊断 flag（tick ISR 上下文能打印） */
-        if (++dump_cnt >= 1000) {
-            dump_cnt = 0;
-            bt_dump_flags();
-        }
     }
 }
 
@@ -105,23 +95,7 @@ int main(void)
      * priority_table[25] 踩内存 + __rt_ffs 永远挑中 idle（2026-12-09 实锤） */
     rt_thread_init(&led_thread, "led", led_entry, RT_NULL,
                    led_stack, sizeof(led_stack), 3, 10);
-
-    /* 诊断：初始帧探针 */
-    bt_str("\r\n[dbg] &led=");          bt_hex((unsigned int)&led_thread);
-    bt_str(" sp=");                     bt_hex((unsigned int)led_thread.sp);
-    {
-        unsigned int *f = (unsigned int *)led_thread.sp;
-        bt_str("\r\n[dbg] frame[0](epc)="); bt_hex(f[0]);
-        bt_str(" [1](epsr)=");              bt_hex(f[1]);
-        bt_str(" [2](r4)=");                bt_hex(f[2]);
-        bt_str(" [43](lr)=");               bt_hex(f[43]);
-    }
     rt_thread_startup(&led_thread);
-    bt_str("\r\n[dbg] after startup: sp="); bt_hex((unsigned int)led_thread.sp);
-    bt_str(" stat=");                       bt_hex(led_thread.stat);
-    bt_str(" flag=");                       bt_hex(rt_thread_switch_interrupt_flag);
-    bt_str(" to=");                         bt_hex(rt_interrupt_to_thread);
-    bt_str(" from=");                       bt_hex(rt_interrupt_from_thread);
 
     bt_str("\r\n[rtt] scheduler starting\r\n");
     nano_tick_ready = 1;   /* tick 从此驱动 Nano 时基（就绪位在调度器启动前一刻打开） */
