@@ -78,6 +78,10 @@ lrw     r0, 0XE000EC08
 bgeni   r1, 0
 st.w    r1, (r0,0)
 
+/* boot trace: 't' switch_to done (tspend armed) */
+movi    r0, 116
+jbsr    bt_mark
+
 psrset  ee,ie
 rts
 /********************************************/
@@ -146,7 +150,7 @@ rts
 
 .global tspend_handler
 .type   tspend_handler, %function
-.weak tspend_handler
+/* 强符号：Nano 独占调度（wm_start 已劫持，FreeRTOS 调度器不启动，无冲突） */
 tspend_handler:
 psrclr ee,ie
 ///压栈 R13-R12,R3-R0
@@ -167,11 +171,26 @@ lrw    r2, rt_interrupt_from_thread
 ld.w   r3, (r2,0)
 bez    r3, _to_thread3
 
+.extern bt_f_save
+.extern bt_f_restore
+
 ///保存from线程上下文
 subi   sp, sp, 64
 fstms  fr0-fr15, (sp)
+
+/* flag: bt_f_save=2（纯汇编直写，禁调 C） */
+lrw    r12, bt_f_save
+movi   r1, 2
+st.w   r1, (r12,0)
+
 subi   sp, sp, 68
 stm    r15-r31,  (sp)
+
+/* flag: bt_f_save=3 */
+lrw    r12, bt_f_save
+movi   r1, 3
+st.w   r1, (r12,0)
+
 subi   sp, sp, 32
 stm    r4-r11,   (sp)
 subi   sp, sp, 8
@@ -181,21 +200,56 @@ stm    r0-r1,    (sp)
 ///更新堆栈地址到thread->sp
 st.w   sp, (r3,0)
 
+/* flag: bt_f_save=4 */
+lrw    r12, bt_f_save
+movi   r1, 4
+st.w   r1, (r12,0)
+
 ///恢复to线程上下文
 _to_thread3:
 lrw    r2, rt_interrupt_to_thread
 ld.w   r0,  (r2,0)
 ld.w   sp,  (r0,0)
 
+/* flag: bt_f_restore=1（r12/r1 空闲） */
+lrw    r12, bt_f_restore
+movi   r1, 1
+st.w   r1, (r12,0)
+
 ldm    r0-r1,   (sp)
 mtcr   r0,   CR<4,0>
 mtcr   r1,   CR<2,0>
+
+/* flag: bt_f_restore=2 */
+lrw    r12, bt_f_restore
+movi   r1, 2
+st.w   r1, (r12,0)
+
 addi   sp, sp, 8
 ldm    r4-r11,  (sp)
+
+/* flag: bt_f_restore=3 */
+lrw    r12, bt_f_restore
+movi   r1, 3
+st.w   r1, (r12,0)
+
+
 addi   sp, sp, 32
 ldm    r15-r31, (sp)
+
+/* flag: bt_f_restore=4 */
+lrw    r12, bt_f_restore
+movi   r1, 4
+st.w   r1, (r12,0)
+
 addi   sp, sp, 68
 fldms  fr0-fr15,(sp)
+
+/* flag: bt_f_restore=5 */
+lrw    r12, bt_f_restore
+movi   r1, 5
+st.w   r1, (r12,0)
+
 addi   sp, sp, 64
 
 ///开启异常中断，设置PSR备份寄存器EPSR
@@ -205,6 +259,13 @@ bseti  r0, 6
 bseti  r0, 8
 mtcr   r0, CR<2,0>
 
+
 //出栈 R0-R3,R12-R13
 ipop
+
+/* flag: bt_f_restore=6（ipop 完，rte 前最后一刻） */
+lrw    r12, bt_f_restore
+movi   r1, 6
+st.w   r1, (r12,0)
+
 rte

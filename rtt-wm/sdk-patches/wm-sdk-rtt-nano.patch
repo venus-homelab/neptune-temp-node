@@ -1,0 +1,485 @@
+diff --git a/components/freertos/port/w80x/cpu_task_sw.S b/components/freertos/port/w80x/cpu_task_sw.S
+index e9bf528..5de013f 100644
+--- a/components/freertos/port/w80x/cpu_task_sw.S
++++ b/components/freertos/port/w80x/cpu_task_sw.S
+@@ -119,11 +119,12 @@ vPortStartTask:
+ 
+ /********************************************************************
+  * Functions: tspend_handler
+- *
++ * (temp_rtt 劫持实验版: 改名让位给 RT-Thread Nano 的强符号 tspend_handler，
++ *  FreeRTOS 调度器在 wm_start 劫持后不会启动，此 handler 不再被向量)
+  ********************************************************************/
+-.global tspend_handler
+-.type   tspend_handler, %function
+-tspend_handler:
++.global freertos_tspend_handler_unused
++.type   freertos_tspend_handler_unused, %function
++freertos_tspend_handler_unused:
+     subi     sp, 68
+     stm      r0-r13, (sp)
+     stw      r15, (sp, 56)
+diff --git a/components/wm_soc/w80x/src/wm_soc_init.c b/components/wm_soc/w80x/src/wm_soc_init.c
+index a91d1a0..be5df19 100644
+--- a/components/wm_soc/w80x/src/wm_soc_init.c
++++ b/components/wm_soc/w80x/src/wm_soc_init.c
+@@ -16,6 +16,7 @@
+ 
+ extern void wm_log_port_init(void);
+ extern void cxx_system_init(void);
++extern void bt_mark(char c);   /* boot trace (temp_rtt boot_trace.c) */
+ 
+ void wm_soc_basic_init(wm_device_t *rcc_dev)
+ {
+@@ -85,4 +86,6 @@ void soc_init(void)
+     wm_log_init();
+ #endif /* CONFIG_COMPONENT_LOG_ENABLED */
+ #endif /* CONFIG_LOG_DEFAULT_LEVEL */
++
++    bt_mark('S');   /* boot trace: soc_init done */
+ }
+diff --git a/components/wm_system/src/wm_system.c b/components/wm_system/src/wm_system.c
+index ba2dd9c..3f303ab 100644
+--- a/components/wm_system/src/wm_system.c
++++ b/components/wm_system/src/wm_system.c
+@@ -38,6 +38,7 @@ extern int main(void);
+ extern void wm_soc_basic_init(wm_device_t *rcc_dev);
+ extern const char *wm_sdk_build_time;
+ extern const char *wm_sdk_build_date;
++extern void bt_mark(char c);   /* boot trace (temp_rtt boot_trace.c) */
+ 
+ static void wm_sys_clk_set(uint8_t clk)
+ {
+@@ -339,11 +340,15 @@ static void dump_chip_info(void)
+ 
+ static void wm_start_task(void *data)
+ {
++    bt_mark('M');   /* boot trace: first FreeRTOS task running */
+     wm_drv_uart_init(CONFIG_LOG_PRINT_UART_DEVICE, WM_SYSTEM_UART_LOG_RX_BUF_SIZE, WM_SYSTEM_UART_LOG_TX_BUF_SIZE);
++    bt_mark('U');
+ 
+     wm_drv_flash_init("iflash");
++    bt_mark('F');
+ 
+     wm_partition_table_init();
++    bt_mark('P');
+ 
+ #if defined(CONFIG_CHIP_HAVE_WIFI) || defined(CONFIG_CHIP_HAVE_BT)
+     wm_ft_param_init();
+@@ -356,6 +361,7 @@ static void wm_start_task(void *data)
+ #ifdef CONFIG_COMPONENT_NVS_ENABLED
+     wm_nvs_init(WM_NVS_DEF_PARTITION);
+ #endif
++    bt_mark('N');
+ 
+     dump_chip_info();
+ 
+@@ -363,10 +369,13 @@ static void wm_start_task(void *data)
+ 
+     /* auto driver init */
+     wm_dt_auto_init_device();
++    bt_mark('D');
+ 
+     /* auto components init */
+     wm_components_init();
++    bt_mark('C');
+ 
++    bt_mark('m');
+     main();
+ 
+     wm_os_internal_task_del(NULL);
+@@ -376,21 +385,31 @@ void wm_start(void)
+ {
+     wm_device_t *rcc_dev = NULL;
+ 
++    bt_mark('W');
+     wm_hal_irq_init();
++    bt_mark('1');
+ 
+     rcc_dev = wm_drv_clock_init("rcc");
++    bt_mark('2');
+ 
+     wm_heap_append_to_heap(WM_HEAP_PSRAM_NAME);
+ 
+     wm_soc_basic_init(rcc_dev);
++    bt_mark('3');
+ 
+     wm_sys_init(rcc_dev);
++    bt_mark('4');
+ 
+     wm_libc_init();
++    bt_mark('5');
+ 
+-    wm_os_internal_task_create(NULL, "main", wm_start_task, NULL, WM_TASK_MAIN_STACK, WM_TASK_MAIN_PRIO, 0);
+-
+-    wm_os_internal_start_scheduler();
++    /* HIJACK (temp_rtt RT-Thread Nano 实验版):
++     * FreeRTOS 调度器不启动，main() 直接在 reset 上下文里跑 Nano 初始化，
++     * rt_system_scheduler_start 后 Nano 独占 CPU（tspend 归 Nano 强符号）。
++     * 时钟/中断/heap/GPIO 驱动已在前面初始化完毕。 */
++    bt_mark('J');
++    main();
++    bt_mark('X');   /* main 返回了（不应发生） */
+ 
+     return;
+ }
+diff --git a/components/xt804/src/cpu_init.c b/components/xt804/src/cpu_init.c
+index 6ca9d4a..a5af109 100644
+--- a/components/xt804/src/cpu_init.c
++++ b/components/xt804/src/cpu_init.c
+@@ -19,6 +19,8 @@ extern int32_t g_top_irqstack;
+ extern uint32_t csi_coret_get_load(void);
+ extern uint32_t csi_coret_get_value(void);
+ 
++extern void bt_mark(char c);   /* boot trace (temp_rtt boot_trace.c) */
++
+ uint32_t irq_vectors[CONFIG_IRQ_VECTOR_SIZE / sizeof(uint32_t)] ATTRIBUTE_IRQRAM;
+ 
+ static void _delay(uint32_t n_us)
+@@ -101,4 +103,6 @@ void cpu_init(void)
+ 
+     NVIC_DisableIRQ(WM_IRQ_UART0);
+     NVIC_ClearPendingIRQ(WM_IRQ_UART0);
++
++    bt_mark('c');   /* boot trace: cpu_init done */
+ }
+diff --git a/components/xt804/src/isr.c b/components/xt804/src/isr.c
+index b2b54e0..036362e 100644
+--- a/components/xt804/src/isr.c
++++ b/components/xt804/src/isr.c
+@@ -1,135 +1,141 @@
+-/*
+- * Copyright (C) 2017 C-SKY Microsystems Co., Ltd. All rights reserved.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- *   http://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
+- */
+-
+-/******************************************************************************
+- * @file     isr.c
+- * @brief    source file for the interrupt server route
+- * @version  V1.0
+- * @date     02. June 2017
+- ******************************************************************************/
+-#include <csi_config.h>
+-#include "wm_irq.h"
+-#include "wm_hal_irq.h"
+-#include "wm_attr.h"
+-
+-extern void systick_handler(void);
+-extern void socv_SysTick_Handler(void);
+-extern void xPortSysTickHandler(void);
+-extern void OSTimeTick(void);
+-extern void SDIOA_IRQHandler(void);
+-extern void HSPI_IRQHandler(void);
+-extern void TIMER0_5_IRQHandler(void);
+-extern void CRYPTION_IRQHandler(void);
+-extern void RSA_F_IRQHandler(void);
+-extern void GPIO_UART0_IRQHandler(void);
+-
+-extern int csi_kernel_intrpt_enter(void);
+-extern int csi_kernel_intrpt_exit(void);
+-
+-extern void PMU_TIMER0_IRQHandler(void);
+-extern void PMU_TIMER1_IRQHandler(void);
+-extern void PMU_GPIO_WAKE_IRQHandler(void);
+-extern void PMU_RTC_IRQHandler(void);
+-
+-#define readl(addr) \
+-    ({ unsigned int __v = (*(volatile unsigned int *) (addr)); __v; })
+-
+-#ifndef CONFIG_KERNEL_NONE
+-#define  CSI_INTRPT_ENTER() csi_kernel_intrpt_enter()
+-#define  CSI_INTRPT_EXIT()  csi_kernel_intrpt_exit()
+-#else
+-#define  CSI_INTRPT_ENTER()
+-#define  CSI_INTRPT_EXIT()
+-#endif
+-
+-wm_hal_irq_info_t g_sw_irq_vector[WM_IRQ_MAX] = {0};
+-
+-ATTRIBUTE_ISR void irq_interrupt_entry(void)
+-{
+-    wm_hal_sw_irq_handle handler;
+-    void *arg;
+-    uint32_t vec = 0;
+-
+-    CSI_INTRPT_ENTER();
+-    asm volatile(
+-        "mfcr    %0, psr \n"
+-        "lsri    %0, 16 \n"
+-        "sextb   %0 \n"
+-        :"=r"(vec):);
+-
+-    vec -= WM_IRQ_SYS_INTR_NUM;
+-
+-    if (vec < WM_IRQ_MAX) {
+-        handler = g_sw_irq_vector[vec].handler;
+-        arg = g_sw_irq_vector[vec].arg;
+-        if (handler) {
+-            handler(vec, arg);
+-        }
+-    }
+-    CSI_INTRPT_EXIT();
+-}
+-
+-//static int tick_test = 0;
+-ATTRIBUTE_ISR void coret_irq_handler(void)
+-{
+-#if 0
+-    if (1000==tick_test)
+-    {
+-        tick_test = 2000;
+-        tls_watchdog_start_cal_elapsed_time();
+-    }
+-    else if (2000 == tick_test)
+-    {
+-        printf("tick=%u\r\n", tls_watchdog_stop_cal_elapsed_time());
+-        tick_test = 0;
+-    }
+-    else
+-    {
+-        tick_test++;
+-    }
+-#endif
+-
+-#ifndef CONFIG_KERNEL_FREERTOS
+-    CSI_INTRPT_ENTER();
+-#endif
+-
+-    readl(0xE000E010);
+-
+-/*
+-#ifdef TLS_CONFIG_FPGA
+-    socv_SysTick_Handler();
+-#endif
+-*/
+-
+-#if defined(CONFIG_KERNEL_RHINO)
+-    systick_handler();
+-#elif defined(CONFIG_KERNEL_FREERTOS)
+-    xPortSysTickHandler();
+-#elif defined(CONFIG_KERNEL_UCOS)
+-    OSTimeTick();
+-#endif
+-
+-#ifndef CONFIG_KERNEL_FREERTOS
+-    CSI_INTRPT_EXIT();
+-#endif
+-}
+-
+-ATTRIBUTE_ISR void gpsec_irq_handler(void)
+-{
+-    CSI_INTRPT_ENTER();
+-    //CRYPTION_IRQHandler();
+-    CSI_INTRPT_EXIT();
+-}
++/*
++ * Copyright (C) 2017 C-SKY Microsystems Co., Ltd. All rights reserved.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *   http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++/******************************************************************************
++ * @file     isr.c
++ * @brief    source file for the interrupt server route
++ * @version  V1.0
++ * @date     02. June 2017
++ ******************************************************************************/
++#include <csi_config.h>
++#include "wm_irq.h"
++#include "wm_hal_irq.h"
++#include "wm_attr.h"
++
++extern void systick_handler(void);
++extern void socv_SysTick_Handler(void);
++extern void xPortSysTickHandler(void);
++extern void OSTimeTick(void);
++extern void SDIOA_IRQHandler(void);
++extern void HSPI_IRQHandler(void);
++extern void TIMER0_5_IRQHandler(void);
++extern void CRYPTION_IRQHandler(void);
++extern void RSA_F_IRQHandler(void);
++extern void GPIO_UART0_IRQHandler(void);
++
++extern int csi_kernel_intrpt_enter(void);
++extern int csi_kernel_intrpt_exit(void);
++
++extern void PMU_TIMER0_IRQHandler(void);
++extern void PMU_TIMER1_IRQHandler(void);
++extern void PMU_GPIO_WAKE_IRQHandler(void);
++extern void PMU_RTC_IRQHandler(void);
++
++#define readl(addr) \
++    ({ unsigned int __v = (*(volatile unsigned int *) (addr)); __v; })
++
++#ifndef CONFIG_KERNEL_NONE
++#define  CSI_INTRPT_ENTER() csi_kernel_intrpt_enter()
++#define  CSI_INTRPT_EXIT()  csi_kernel_intrpt_exit()
++#else
++#define  CSI_INTRPT_ENTER()
++#define  CSI_INTRPT_EXIT()
++#endif
++
++wm_hal_irq_info_t g_sw_irq_vector[WM_IRQ_MAX] = {0};
++
++ATTRIBUTE_ISR void irq_interrupt_entry(void)
++{
++    wm_hal_sw_irq_handle handler;
++    void *arg;
++    uint32_t vec = 0;
++
++    CSI_INTRPT_ENTER();
++    asm volatile(
++        "mfcr    %0, psr \n"
++        "lsri    %0, 16 \n"
++        "sextb   %0 \n"
++        :"=r"(vec):);
++
++    vec -= WM_IRQ_SYS_INTR_NUM;
++
++    if (vec < WM_IRQ_MAX) {
++        handler = g_sw_irq_vector[vec].handler;
++        arg = g_sw_irq_vector[vec].arg;
++        if (handler) {
++            handler(vec, arg);
++        }
++    }
++    CSI_INTRPT_EXIT();
++}
++
++//static int tick_test = 0;
++void __attribute__((weak)) user_tick_hook(void) { }
++int __attribute__((weak)) user_tick_mode = 0;   /* 非0: 外部内核（如 RT-Thread Nano）接管 tick，跳过 FreeRTOS 处理 */
++    
++ATTRIBUTE_ISR void coret_irq_handler(void)
++{
++#if 0
++    if (1000==tick_test)
++    {
++        tick_test = 2000;
++        tls_watchdog_start_cal_elapsed_time();
++    }
++    else if (2000 == tick_test)
++    {
++        printf("tick=%u\r\n", tls_watchdog_stop_cal_elapsed_time());
++        tick_test = 0;
++    }
++    else
++    {
++        tick_test++;
++    }
++#endif
++
++#ifndef CONFIG_KERNEL_FREERTOS
++    CSI_INTRPT_ENTER();
++#endif
++
++    readl(0xE000E010);
++
++/*
++#ifdef TLS_CONFIG_FPGA
++    socv_SysTick_Handler();
++#endif
++*/
++
++#if defined(CONFIG_KERNEL_RHINO)
++    systick_handler();
++#elif defined(CONFIG_KERNEL_FREERTOS)
++    if (!user_tick_mode) {
++        xPortSysTickHandler();
++    }
++    user_tick_hook();
++#elif defined(CONFIG_KERNEL_UCOS)
++    OSTimeTick();
++#endif
++
++#ifndef CONFIG_KERNEL_FREERTOS
++    CSI_INTRPT_EXIT();
++#endif
++}
++
++ATTRIBUTE_ISR void gpsec_irq_handler(void)
++{
++    CSI_INTRPT_ENTER();
++    //CRYPTION_IRQHandler();
++    CSI_INTRPT_EXIT();
++}
+diff --git a/components/xt804/src/startup.S b/components/xt804/src/startup.S
+index 6e7f729..7a60f5f 100644
+--- a/components/xt804/src/startup.S
++++ b/components/xt804/src/startup.S
+@@ -116,6 +116,10 @@ reset_handler:
+     lrw     r0, g_top_irqstack
+     mov     sp, r0
+ 
++    /* boot trace: 'R' reset entry (sp ready) */
++    movi    r0, 82
++    jbsr    bt_mark
++
+ /*
+  *	move __Vectors to irq_vectors
+  */
+@@ -138,6 +142,10 @@ reset_handler:
+ 
+ .L_loopv0_done:
+ 
++    /* boot trace: 'v' vector copy done */
++    movi    r0, 118
++    jbsr    bt_mark
++
+ /*
+  *  The ranges of copy from/to are specified by following symbols
+  *    __etext: LMA of start of the section to copy from. Usually end of text
+@@ -165,6 +173,10 @@ reset_handler:
+ 
+ .L_loop0_done:
+ 
++    /* boot trace: 'd' data copy done */
++    movi    r0, 100
++    jbsr    bt_mark
++
+ /*
+  *  The BSS section is specified by following symbols
+  *    __bss_start__: start of the BSS section.
+@@ -191,6 +203,10 @@ reset_handler:
+ .L_loop1_done:
+ #endif
+ 
++    /* boot trace: 'b' bss clear done */
++    movi    r0, 98
++    jbsr    bt_mark
++
+ #ifndef __NO_SYSTEM_INIT
+     jbsr    cpu_init
+ #endif
+@@ -199,6 +215,10 @@ reset_handler:
+     jbsr    soc_init
+ #endif
+ 
++    /* boot trace: 's' soc_init done */
++    movi    r0, 115
++    jbsr    bt_mark
++
+     jbsr    wm_start
+     .size   reset_handler, . - reset_handler
+ 

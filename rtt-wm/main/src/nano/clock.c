@@ -74,14 +74,20 @@ void rt_tick_increase(void)
     /* check time slice */
     thread = rt_thread_self();
 
-    -- thread->remaining_tick;
-    if (thread->remaining_tick == 0)
+    /* 调度器未启动时 rt_thread_self()==NULL，直接解引用会写 NULL+offsetof
+     * （2026-12-09 W800 实测：ready=1 后第一发 tick 即崩）。上游 RT-Thread
+     * 后续版本也有此 NULL 守卫。 */
+    if (thread != RT_NULL)
     {
-        /* change to initialized tick */
-        thread->remaining_tick = thread->init_tick;
+        -- thread->remaining_tick;
+        if (thread->remaining_tick == 0)
+        {
+            /* change to initialized tick */
+            thread->remaining_tick = thread->init_tick;
 
-        /* yield */
-        rt_thread_yield();
+            /* yield */
+            rt_thread_yield();
+        }
     }
 
     /* check timer */
