@@ -58,8 +58,29 @@
   失败可连试——设备常残留 BootROM C 流态免按 RESET）
 - 监听: pyserial 115200 8N1 读 /dev/ttyUSB0
 - SDK 改动备份: ~/homelab/tmp/sdk-boottrace-backup/（startup.S cpu_init.c
-  wm_soc_init.c wm_system.c cpu_task_sw.S）
+  wm_soc_init.c wm_system.c cpu_task_sw.S libcsi_math.a.orig librf.a.orig）
 - 恢复温度节点: 烧 ~/homelab/tmp/ota-firmware/temp_node_v25_backup.fls
+
+## 瘦身 + cmake 版本兼容（2026-12-09 下午）
+- **397KB → 70.9KB（-82%）**，LED/tick/调度零回归：
+  1. prj.config 砍网络全家桶（prj.config.min 入库，无敏感信息）
+  2. xt804/CMakeLists.txt 移除 libcsi_math/dsp2_nn：whole-archive 强拉
+     soft-float f64 成员（FPU ABI 冲突）+ 库内悬空引用
+     （csi_radix4_butterfly_q15 在任何库都无定义）
+  3. librf.a 删 rx_iq_mismatch.o（拉 sqrt/sin/cos double 数学，死代码，
+     库内/源码零引用）
+- **cmake 版本兼容（不再强制 3.25.1）**：
+  - 现象：系统 cmake 4.2.3 configure 的链接命令丢失全部 LINK_FLAGS
+    （-mhard-float 没了）→ soft-float libgcc DF 成员拉入 → "different
+    FPU ABI" + crt0（引用 ld 脚本未定义的 __stack）级联假错误
+  - 根因：链接模板 `<CMAKE_C_LINK_FLAGS>` 占位符在 cmake 4.x 生成 ninja
+    时被丢（3.25.1 还展开）；SDK 把 -mhard-float 等设在 LINK_FLAGS 变量里
+    却无人传给 target
+  - 修复：project.cmake 的 elf macro 里
+    `target_link_libraries(${project_elf} ${LINK_FLAGS})` 显式注入——
+    4.2.3/3.25.1 双向验证通过（3.25.1 下 flags 双份幂等无害）
+  - 教训：**"必须用配套 cmake"的锁死，多半是模板占位符/私有变量链的
+    版本脆弱性，找到注入点做显式传递即可解开**
 
 ## 下一步（可选）
 - [ ] 清理诊断打点（保留 bt_mark 骨架），把 dbg/flag 输出精简
