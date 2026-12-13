@@ -18,6 +18,8 @@ v25 作为生产/参考实现归档；Nano 分支做轻量实验平台。
 - 构建产物 **70.9KB**（prj.config.min 最小配置，网络全家桶已砍）
 - 串口命令（115200）：`temp` 读温度 / `ver` 版本 / `upd:<size>` 串口自升级
 - **升级固件不用按 RESET**：
+参考:
+[W806-Uarts: 基于W806的串口收发数据框架 (gitee.com)](https://gitee.com/awesomeoy/w806-uarts)
 
 ```bash
 python3 ~/homelab/tmp/neptune-ota-serial.py    # 默认用最新构建的 temp_rtt_ota.img
