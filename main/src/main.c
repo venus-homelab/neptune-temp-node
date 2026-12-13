@@ -28,6 +28,31 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
+
+/* v25-rMAC（2026-12-13）：ft 区已被历次烧录覆盖（wm_ft_get_mac_addr 返回
+ * ff:ff:ff:ff:ff:ff，广播 MAC 连 AP 会把全家 WiFi 打崩）。强符号覆盖 SDK
+ * wm_system.a 的 weak 实现，用 locally-administered 缺省 MAC。 */
+int wm_sys_get_mac_addr(wm_mac_type_t mac_type, uint8_t *mac_addr, uint8_t mac_addr_len)
+{
+    static const unsigned char fb[6] = {0x02, 0x42, 0x57, 0x38, 0x30, 0x30};
+    int k;
+    if (mac_addr == 0 || mac_addr_len != 6) return -3;
+    for (k = 0; k < 6; k++) mac_addr[k] = fb[k];
+    return 0;
+}
+
+/* startup.S（SDK xt804）遗留的 12-09 启动打点调用——v25 构建无 boot_trace.o，
+ * 提供空实现满足链接（打点由 RTT 侧 board.c 承担）。 */
+void bt_mark(char c) { (void)c; }
+void bt_hex(unsigned int v) { (void)v; }
+/* trap_c.c（SDK xt804）12-09 异常 dump 遗留引用——v25（FreeRTOS）无 RTT
+ * 切换三态，提供空定义满足链接。 */
+volatile unsigned int rt_interrupt_from_thread = 0;
+volatile unsigned int rt_interrupt_to_thread = 0;
+volatile unsigned int rt_thread_switch_interrupt_flag = 0;
+volatile unsigned int bt_f_tspend = 0;
+volatile unsigned int bt_f_switch = 0;
+void bt_dump_flags(void) { }
 #include "wm_nm_api.h"
 
 #define LOG_TAG "neptune_node"
