@@ -40,11 +40,6 @@ python3 ~/homelab/tmp/neptune-ota-serial.py    # 默认用最新构建的 temp_r
 - 构建要求：cmake-3.25.1 或 ≥4.x（project.cmake 已做版本兼容）；
   详见 `rtt-wm/FINDINGS.md`（根因链/方法论/全部坑）
 
-## v25-freertos 分支
-
-- `./sync-and-build.sh` 构建，OTA 镜像 + `mosquitto_pub` 触发升级
-- 配置（SSID/密码）在 gitignored 的 `prj.config`，模板见 `prj.config.example`
-- 完整战报：`docs/`（含 oled-final.md 的 OLED pad 失效终局报告）
 
 ## 私密值（不入库）
 
