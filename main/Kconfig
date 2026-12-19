@@ -25,3 +25,9 @@ menu "Example configuration"
             URL of the broker to connect to
 
 endmenu
+
+    config APP_WIFI_ENABLE
+        bool "Enable WiFi/MQTT (disable for serial-only diagnosis)"
+        default y
+        help
+            Turn off to bring up CLI-only diagnostic firmware.

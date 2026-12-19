@@ -28,6 +28,34 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
+#include "wm_cli.h"
+#include "wm_ft_param.h"
+#include "wm_drv_flash.h"
+
+/* v25-rMAC（2026-12-13）：ft 区已被历次烧录覆盖（wm_ft_get_mac_addr 返回
+ * ff:ff:ff:ff:ff:ff，广播 MAC 连 AP 会把全家 WiFi 打崩）。强符号覆盖 SDK
+ * wm_system.a 的 weak 实现，用 locally-administered 缺省 MAC。 */
+int wm_sys_get_mac_addr(wm_mac_type_t mac_type, uint8_t *mac_addr, uint8_t mac_addr_len)
+{
+    static const unsigned char fb[6] = {0x02, 0x42, 0x57, 0x38, 0x30, 0x30};
+    int k;
+    if (mac_addr == 0 || mac_addr_len != 6) return -3;
+    for (k = 0; k < 6; k++) mac_addr[k] = fb[k];
+    return 0;
+}
+
+/* startup.S（SDK xt804）遗留的 12-09 启动打点调用——v25 构建无 boot_trace.o，
+ * 提供空实现满足链接（打点由 RTT 侧 board.c 承担）。 */
+void bt_mark(char c) { (void)c; }
+void bt_hex(unsigned int v) { (void)v; }
+/* trap_c.c（SDK xt804）12-09 异常 dump 遗留引用——v25（FreeRTOS）无 RTT
+ * 切换三态，提供空定义满足链接。 */
+volatile unsigned int rt_interrupt_from_thread = 0;
+volatile unsigned int rt_interrupt_to_thread = 0;
+volatile unsigned int rt_thread_switch_interrupt_flag = 0;
+volatile unsigned int bt_f_tspend = 0;
+volatile unsigned int bt_f_switch = 0;
+void bt_dump_flags(void) { }
 #include "wm_nm_api.h"
 
 #define LOG_TAG "neptune_node"
@@ -60,6 +88,8 @@
 #define SENSOR_TASK_STACK 4096
 #define SENSOR_TASK_PRIO  5
 
+#define FW_VERSION       "v26-cli-ftfix"
+
 #define DEV_IDENTIFIERS  "\"identifiers\":[\"w800_neptune\"],\"name\":\"Neptune W800\"," \
                          "\"model\":\"HH-SLNPT10x\",\"manufacturer\":\"HOPERUN/WinnerMicro\""
 
@@ -88,6 +118,52 @@ static void led_init(void)
     wm_drv_gpio_iomux_func_sel(LED_PIN, WM_GPIO_IOMUX_FUN5);
     wm_drv_gpio_set_dir(LED_PIN, WM_GPIO_DIR_OUTPUT);
     led_write(false);
+}
+
+/* 开机 LED 闪 3 下（自检信号，结束保持熄灭） */
+static void boot_blink(void)
+{
+    for (int i = 0; i < 3; i++) {
+        wm_drv_gpio_data_reset(LED_PIN);            /* 低电平点亮 */
+        vTaskDelay(pdMS_TO_TICKS(120));
+        wm_drv_gpio_data_set(LED_PIN);
+        vTaskDelay(pdMS_TO_TICKS(120));
+    }
+}
+
+/* ---------- ft 分区自修复 ----------
+ * ft(0x0/0x1000) 存出厂 RF 校准/MAC；被擦成全 FF 后 rf_cal_flag 无效，
+ * RF 驱动拒绝初始化 → WiFi 永远起不来。检测到魔数缺失时用 SDK 官方
+ * wm_ft_set_* API 写入中性参数（DC/IQ/gain 保持全 FF = 不补偿，与
+ * v25-rMAC 之前"ft 被覆盖但能连"时的实际生效值一致），并置校准标志。 */
+#define FT_MAGIC 0xA0FFFF9FUL
+
+static bool ft_valid(void)
+{
+    wm_device_t *flash_dev = wm_dt_get_device_by_name("iflash");
+    uint32_t magic = 0;
+    if (!flash_dev ||
+        wm_drv_flash_read(flash_dev, 0, (uint8_t *)&magic, 4) != WM_ERR_SUCCESS)
+        return false;
+    return magic == FT_MAGIC;
+}
+
+static void ft_repair(void)
+{
+    uint8_t  mac[6]    = { 0x02, 0x42, 0x57, 0x38, 0x30, 0x30 };
+    uint8_t  btmac[6]  = { 0x02, 0x42, 0x57, 0x38, 0x30, 0x31 };
+    int32_t  freq0     = 0;
+    uint32_t cal_done  = 1;
+    wm_ft_adc_cal_t adc_cal = { 0 };   /* valid_cnt=0：不用 ADC 通道校准 */
+
+    wm_log_warn("ft partition invalid, writing neutral params...");
+    int r1 = wm_ft_set_mac_addr(mac);
+    int r2 = wm_ft_set_bt_mac_addr(btmac);
+    int r3 = wm_ft_freq_err_op((uint8_t *)&freq0, 1);
+    int r4 = wm_ft_rf_cal_finish_op((uint8_t *)&cal_done, 1);
+    int r5 = wm_ft_set_adc_cal_param(&adc_cal);
+    wm_log_warn("ft repair: mac=%d bt=%d freq=%d calflag=%d adc=%d",
+                r1, r2, r3, r4, r5);
 }
 
 /* ---------- MQTT publish helpers ---------- */
@@ -230,8 +306,6 @@ static void sensor_task(void *arg)
     char payload[64];
     bool discovery_ok = false;
 
-    led_init();
-
     if (adc_dev == NULL) {
         wm_log_error("adc init failed");
         vTaskDelete(NULL);
@@ -299,8 +373,181 @@ static void sensor_task(void *arg)
     }
 }
 
+/* ---------- 串口 CLI 命令 ---------- */
+#include "wm_hal_flash.h"
+
+static wm_flash_reg_t *fl_hw(void)
+{
+    wm_device_t *dev = wm_dt_get_device_by_name("iflash");
+    if (!dev || !dev->hw) return NULL;
+    return (wm_flash_reg_t *)((wm_dt_hw_iflash_t *)dev->hw)->reg_base;
+}
+
+static uint8_t fl_read_sr_cmd(wm_flash_reg_t *hw, uint8_t cmd)
+{
+    wm_ll_flash_reset_cmd_info(hw, 0);
+    wm_ll_flash_set_cmd_info_cmd(hw, cmd);
+    wm_ll_flash_set_cmd_info_is_read_cmd(hw, 1);
+    wm_ll_flash_set_cmd_info_has_data(hw, 1);
+    wm_ll_flash_set_cmd_info_data_size(hw, 0);
+    wm_ll_flash_set_cmd_start_start(hw, 1);
+    while (wm_ll_flash_get_cmd_start_start(hw)) ;
+    return (uint8_t)(wm_ll_flash_read_data_from_fifo(0) & 0xFF);
+}
+
+static void fl_write_sr_cmd(wm_flash_reg_t *hw, uint8_t cmd_wrsr, uint8_t val)
+{
+    wm_ll_flash_reset_cmd_info(hw, 0);
+    wm_ll_flash_set_cmd_info_cmd(hw, 0x06);          /* WREN */
+    wm_ll_flash_set_cmd_start_start(hw, 1);
+    while (wm_ll_flash_get_cmd_start_start(hw)) ;
+
+    wm_ll_flash_reset_cmd_info(hw, 0);
+    wm_ll_flash_set_cmd_info_cmd(hw, cmd_wrsr);      /* WRSR/WRSR1 */
+    wm_ll_flash_set_cmd_info_is_pp(hw, 1);
+    wm_ll_flash_set_cmd_info_has_data(hw, 1);
+    wm_ll_flash_set_cmd_info_data_size(hw, 0);
+    wm_ll_flash_write_data_to_fifo(0, val);
+    wm_ll_flash_set_cmd_start_start(hw, 1);
+    while (wm_ll_flash_get_cmd_start_start(hw)) ;
+}
+
+static void cli_cmd_flsr(int argc, char *argv[])
+{
+    (void)argc; (void)argv;
+    wm_flash_reg_t *hw = fl_hw();
+    if (!hw) { wm_cli_printf("no iflash dev\r\n"); return; }
+    uint8_t sr  = fl_read_sr_cmd(hw, 0x05);
+    uint8_t sr1 = fl_read_sr_cmd(hw, 0x35);
+    wm_cli_printf("SR  (0x05) = %02x  [BP2 BP1 BP0 TB SECReserved WEL BUSY]\r\n", sr);
+    wm_cli_printf("SR1 (0x35) = %02x\r\n", sr1);
+}
+
+static void cli_cmd_flwr(int argc, char *argv[])
+{
+    wm_flash_reg_t *hw = fl_hw();
+    if (!hw) { wm_cli_printf("no iflash dev\r\n"); return; }
+    if (argc < 2) { wm_cli_printf("usage: flwr <0xNN>   (write SR, e.g. flwr 0x00)\r\n"); return; }
+    uint8_t val = (uint8_t)strtoul(argv[1], NULL, 0);
+    fl_write_sr_cmd(hw, 0x01, val);
+    uint8_t sr = fl_read_sr_cmd(hw, 0x05);
+    wm_cli_printf("SR now = %02x (want %02x)\r\n", sr, val);
+}
+
+WM_CLI_CMD_DEFINE(flsr, cli_cmd_flsr, read flash status registers, flsr);
+WM_CLI_CMD_DEFINE(flwr, cli_cmd_flwr, write flash status register SR, flwr <val>);
+extern int wm_drv_iflash_wr_with_erase_private(wm_device_t *dev, uint32_t offset, uint8_t *in_buf, uint32_t in_buf_len);
+
+static void cli_cmd_ftw(int argc, char *argv[])
+{
+    (void)argc; (void)argv;
+    wm_device_t *flash_dev = wm_dt_get_device_by_name("iflash");
+    uint8_t wbuf[16] = { 0x5A, 0xA5, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+                         0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E };
+    uint8_t rbuf[16] = { 0 };
+    if (!flash_dev) { wm_cli_printf("no iflash dev\r\n"); return; }
+    int wr = wm_drv_iflash_wr_with_erase_private(flash_dev, 0x1F00, wbuf, sizeof(wbuf));
+    int rd = wm_drv_flash_read(flash_dev, 0x1F00, rbuf, sizeof(rbuf));
+    wm_cli_printf("private write rc=%d, read rc=%d\r\n", wr, rd);
+    wm_cli_printf("wrote: ");
+    for (int i = 0; i < 16; i++) wm_cli_printf("%02x ", wbuf[i]);
+    wm_cli_printf("\r\nread : ");
+    for (int i = 0; i < 16; i++) wm_cli_printf("%02x ", rbuf[i]);
+    wm_cli_printf("\r\n%s\r\n", memcmp(wbuf, rbuf, 16) == 0 ? "MATCH - write works" : "MISMATCH - write broken");
+}
+
+WM_CLI_CMD_DEFINE(ftw, cli_cmd_ftw, raw private write probe at 0x1F00, ftw);
+static void cli_cmd_version(int argc, char *argv[])
+{
+    (void)argc; (void)argv;
+    uint8_t mac[6] = { 0 };
+    wm_ft_get_mac_addr(mac);
+    wm_cli_printf("firmware : %s\r\n", FW_VERSION);
+    wm_cli_printf("built    : %s %s\r\n", __DATE__, __TIME__);
+    wm_cli_printf("uptime   : %u s\r\n",
+                  (unsigned)(xTaskGetTickCount() * portTICK_PERIOD_MS / 1000));
+    wm_cli_printf("ft mac   : %02x:%02x:%02x:%02x:%02x:%02x\r\n",
+                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    wm_cli_printf("wifi sta : %d\r\n", (int)wm_nm_get_wifi_station_state());
+    wm_cli_printf("last temp: %.1f C\r\n", g_last_temp);
+    wm_cli_printf("led      : %s\r\n", g_led_on ? "ON" : "OFF");
+}
+
+static void cli_cmd_temp(int argc, char *argv[])
+{
+    (void)argc; (void)argv;
+    wm_cli_printf("chip temp: %.1f C (last report)\r\n", g_last_temp);
+}
+
+static void cli_cmd_led(int argc, char *argv[])
+{
+    if (argc < 2) {
+        wm_cli_printf("usage: led on|off|toggle\r\n");
+        return;
+    }
+    if      (!strcasecmp(argv[1], "on"))     g_led_cmd = 1;
+    else if (!strcasecmp(argv[1], "off"))    g_led_cmd = 0;
+    else if (!strcasecmp(argv[1], "toggle")) g_led_cmd = 2;
+    else { wm_cli_printf("unknown arg: %s\r\n", argv[1]); return; }
+    wm_cli_printf("led cmd queued\r\n");
+}
+
+static void cli_cmd_ft(int argc, char *argv[])
+{
+    (void)argc; (void)argv;
+    wm_device_t *flash_dev = wm_dt_get_device_by_name("iflash");
+    uint32_t magic0 = 0, magic1 = 0, cal_flag = 0;
+    int32_t freq = 0;
+    uint8_t mac[6] = { 0 };
+    if (flash_dev) {
+        wm_drv_flash_read(flash_dev, 0, (uint8_t *)&magic0, 4);
+        wm_drv_flash_read(flash_dev, 0x1000, (uint8_t *)&magic1, 4);
+    }
+    wm_ft_get_mac_addr(mac);
+    wm_ft_rf_cal_finish_op((uint8_t *)&cal_flag, 0);
+    wm_ft_freq_err_op((uint8_t *)&freq, 0);
+    wm_cli_printf("ft copy0 magic: %08x (%s)\r\n", magic0,
+                  magic0 == 0xA0FFFF9FUL ? "OK" : "BAD");
+    wm_cli_printf("ft copy1 magic: %08x (%s)\r\n", magic1,
+                  magic1 == 0xA0FFFF9FUL ? "OK" : "BAD");
+    wm_cli_printf("ft wifi mac   : %02x:%02x:%02x:%02x:%02x:%02x\r\n",
+                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    wm_cli_printf("rf cal flag   : %u\r\n", (unsigned)cal_flag);
+    wm_cli_printf("rf freq err   : %d Hz\r\n", (int)freq);
+}
+
+static void cli_cmd_ftfix(int argc, char *argv[])
+{
+    (void)argc; (void)argv;
+    wm_cli_printf("ft repair attempt...\r\n");
+    ft_repair();
+    cli_cmd_ft(0, NULL);
+}
+
+WM_CLI_CMD_DEFINE(ftfix, cli_cmd_ftfix, retry ft repair now, ftfix);
+WM_CLI_CMD_DEFINE(fw, cli_cmd_version, show firmware and status, fw);
+WM_CLI_CMD_DEFINE(temp, cli_cmd_temp, show last chip temperature, temp);
+WM_CLI_CMD_DEFINE(led, cli_cmd_led, control led on off toggle, led <on|off|toggle>);
+WM_CLI_CMD_DEFINE(ft, cli_cmd_ft, dump ft partition status, ft);
+
 int main(void)
 {
+    led_init();
+    boot_blink();                 /* 开机自检：LED 闪 3 下 */
+
+    if (!ft_valid()) {            /* ft 缺失 → 尝试修复；成功才重启，失败留在 CLI 继续诊断 */
+        ft_repair();
+        if (ft_valid()) {
+            wm_log_info("ft repaired, rebooting for clean RF init");
+            vTaskDelay(pdMS_TO_TICKS(300));
+            NVIC_SystemReset();
+        }
+        wm_log_error("ft repair FAILED - continue (wifi will not work)");
+    }
+
+    wm_log_info("neptune temp node %s built %s %s", FW_VERSION, __DATE__, __TIME__);
+
+#if CONFIG_APP_WIFI_ENABLE
     wifi_init_sta();
 
     wm_mqtt_client_config_t mqtt_cfg = {
@@ -313,6 +560,9 @@ int main(void)
     } else {
         wm_log_error("mqtt client init failed");
     }
+#else
+    wm_log_warn("APP_WIFI_ENABLE=n: wifi/mqtt skipped (serial-only diag build)");
+#endif
 
     xTaskCreate(sensor_task, "sensor", SENSOR_TASK_STACK, NULL, SENSOR_TASK_PRIO, NULL);
 
